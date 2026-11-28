@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { captureVisible, recognizeNative, installNative, hostHooks, onHostVisibility, nativeFetch } from "../src/app/native.ts";
+import { captureVisible, recognizeNative, installNative, hostHooks, onHostVisibility, onHostInsets, visibleViewport, nativeFetch } from "../src/app/native.ts";
 import { cleanOcrLines } from "../src/lib/ocrText.ts";
 
 const g = globalThis as Record<string, unknown>;
@@ -93,4 +93,35 @@ test("模型请求选择不会跟跳转的原生入口；旧宿主 fail closed�
   delete window.Native.httpStartNoRedirect;
   await assert.rejects(nativeFetch("https://model.example/v1/messages", { redirect: "error" }), /Update the app to send model requests securely/);
   assert.deepEqual([ordinary, safe], [1, 1], "绝不退回会跟跳转的旧宿主方法");
+});
+
+test("软键盘与安全区：兼容旧四元组，同时正确融合宿主 IME 高度与 visualViewport 且不重复扣减", () => {
+  Object.assign(window, { innerHeight: 844, visualViewport: { height: 844, offsetTop: 0 } });
+  let updates = 0;
+  const off = onHostInsets(() => { updates++; });
+  try {
+    window.__fsHost!.insets("24,0,24,0");
+    assert.equal(updates, 1);
+    assert.deepEqual(visibleViewport(), { top: 0, height: 844, bottomInset: 0, keyboardOpen: false });
+
+    // Android 15+ 旧版 WebView：visualViewport 不缩小，靠宿主量出的软键盘顶边抬起输入栏
+    window.__fsHost!.insets("24,0,0,0,320,524");
+    assert.equal(updates, 2);
+    assert.deepEqual(visibleViewport(), { top: 0, height: 524, bottomInset: 320, keyboardOpen: true });
+
+    // 新版 Chromium WebView：宿主与 visualViewport 同时报键盘，不得重复扣减成 204
+    Object.assign(window, { visualViewport: { height: 524, offsetTop: 0 } });
+    assert.deepEqual(visibleViewport(), { top: 0, height: 524, bottomInset: 320, keyboardOpen: true });
+
+    // 聚焦瞬间若浏览器平移了 visualViewport，仍对齐屏幕上键盘上方的那 524px
+    Object.assign(window, { visualViewport: { height: 524, offsetTop: 320 } });
+    assert.deepEqual(visibleViewport(), { top: 320, height: 524, bottomInset: 0, keyboardOpen: true });
+
+    // 软键盘收起后完整还原
+    Object.assign(window, { visualViewport: { height: 844, offsetTop: 0 } });
+    window.__fsHost!.insets("24,0,24,0,0,0");
+    assert.deepEqual(visibleViewport(), { top: 0, height: 844, bottomInset: 0, keyboardOpen: false });
+  } finally {
+    off();
+  }
 });

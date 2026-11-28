@@ -38,7 +38,7 @@ export interface NativeBridge {
   setFullscreen(hidden: boolean): void;
   /** 宿主的版本名。 */
   version(): string;
-  /** 系统栏 / 刘海压在 WebView 上的那几条边，"上,右,下,左"，单位 CSS px。 */
+  /** 系统栏 / 刘海 / 软键盘压在 WebView 上的尺寸，"上,右,下,左[,键盘高,键盘顶边位置]"，单位 CSS px。 */
   insets(): string;
   /**
    * 这个安装是不是 debug 签名的。是的话装不了正式签名的升级包（见 lib/update.ts），
@@ -389,22 +389,71 @@ function external(input: RequestInfo | URL): boolean {
   }
 }
 
+let imeInsetPx = 0;
+let imeViewportPx = 0;
+const insetListeners: Array<() => void> = [];
+
+/** 宿主报来新的安全区或软键盘高度时通知页面（部分 WebView 软键盘弹出时不触发 visualViewport resize）。 */
+export function onHostInsets(fn: () => void): () => void {
+  insetListeners.push(fn);
+  return () => {
+    const at = insetListeners.indexOf(fn);
+    if (at >= 0) insetListeners.splice(at, 1);
+  };
+}
+
+export interface VisibleViewport {
+  top: number;
+  height: number;
+  bottomInset: number;
+  keyboardOpen: boolean;
+}
+
 /**
- * 安全区。宿主量出系统栏 / 刘海压在 WebView 上的那几条边（"上,右,下,左"，CSS px），
- * 这里写成 --inset-* 四个变量，app.css 拿它和 env(safe-area-inset-*) 取大的那个用。
+ * 计算当前在软键盘之上的可见视口框（相对于布局视口，单位 CSS px）。
  *
- * 为什么不直接信 env()：Android 15+ 强制把窗口铺满整块屏，网页画到系统栏底下，
- * 而 WebView 的 env(safe-area-inset-*) 认不认系统栏（还是只认刘海）没有定论。
+ * 同时结合 window.visualViewport 与宿主量出的键盘顶边位置：
+ * - Android 15+ 强制全屏后 adjustResize 不再缩小 WebView，旧版或定制 WebView 也未必更新 visualViewport；
+ * - 新版 Chromium WebView 会随软键盘缩小 visualViewport.height（甚至聚焦瞬间平移 offsetTop）；
+ * - 宿主报的 imeViewportPx 是「WebView 顶边到键盘顶边」的绝对高度，与 visualViewport.height 取小不会重复扣减。
+ */
+export function visibleViewport(): VisibleViewport {
+  const layoutHeight = window.innerHeight || 0;
+  const vv = window.visualViewport;
+  const vvHeight = Math.min(layoutHeight, vv?.height ?? layoutHeight);
+  const height = Math.max(0, imeViewportPx > 0 ? Math.min(vvHeight, imeViewportPx) : vvHeight);
+  const top = Math.max(0, Math.min(vv?.offsetTop ?? 0, layoutHeight - height));
+  const bottomInset = Math.max(0, layoutHeight - (top + height));
+  const keyboardOpen = imeInsetPx > 0 || layoutHeight - height > 80;
+  return { top, height, bottomInset, keyboardOpen };
+}
+
+/**
+ * 安全区与软键盘遮挡。宿主量出系统栏 / 刘海 / 软键盘真正压在 WebView 上的尺寸（CSS px），
+ * 这里写成 --inset-* 变量，app.css 拿它和 env(safe-area-inset-*) 取大的那个用。
+ *
+ * 为什么不直接信 env()：Android 15+ 强制把窗口铺满整块屏，网页画到系统栏和软键盘底下，
+ * 而 WebView 的 env(safe-area-inset-*) 与 visualViewport 在不同系统版本上行为不一。
  * 宿主那边是量出来的，确定。
  */
 function applyInsets(csv: string): void {
   const parts = csv.split(",");
-  const px = (i: number): string => `${Number(parts[i]) || 0}px`;
-  const s = document.documentElement.style;
-  s.setProperty("--inset-top", px(0));
-  s.setProperty("--inset-right", px(1));
-  s.setProperty("--inset-bottom", px(2));
-  s.setProperty("--inset-left", px(3));
+  const num = (i: number): number => {
+    const n = Number(parts[i]);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const px = (n: number): string => `${n}px`;
+  imeInsetPx = num(4);
+  imeViewportPx = num(5);
+  if (typeof document !== "undefined") {
+    const s = document.documentElement.style;
+    s.setProperty("--inset-top", px(num(0)));
+    s.setProperty("--inset-right", px(num(1)));
+    s.setProperty("--inset-bottom", px(num(2)));
+    s.setProperty("--inset-left", px(num(3)));
+    s.setProperty("--inset-ime", px(imeInsetPx));
+  }
+  for (const fn of [...insetListeners]) fn();
 }
 
 /**
@@ -413,6 +462,8 @@ function applyInsets(csv: string): void {
  */
 export function installNative(): void {
   if (typeof window === "undefined") return;
+  imeInsetPx = 0;
+  imeViewportPx = 0;
   window.__fsHttp = callbacks;
   window.__fsUpdate = updateCallbacks;
   window.__fsCapture = imageCallbacks(captures);

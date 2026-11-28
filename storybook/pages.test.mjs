@@ -870,3 +870,49 @@ test('failed or stopped vocabulary chat preserves input and marks partial answer
     } finally { close(); }
   }
 });
+test('vocabulary chat lifts composer and word picker above mobile IME without double-shrinking', async () => {
+  const { dom, close } = chatPreview();
+  try {
+    await chatSettle();
+    const { window } = dom;
+    const { document, Event } = window;
+    window.innerHeight = 844;
+    const listeners = new Map();
+    const vv = {
+      height: 844,
+      offsetTop: 0,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener() {},
+    };
+    window.visualViewport = vv;
+    window.dispatchEvent(new Event('resize'));
+    assert.equal(document.body.style.height, '844px');
+    assert.equal(document.body.classList.contains('keyboard-open'), false);
+
+    // Android 15+ edge-to-edge host reports IME overlap even when WebView visualViewport stays full height.
+    window.__fsHost.insets('24,0,0,0,320,524');
+    assert.equal(document.body.style.height, '524px');
+    assert.equal(document.body.style.top, '0px');
+    assert.equal(document.body.style.bottom, 'auto');
+    assert.equal(document.documentElement.style.getPropertyValue('--vv-bottom'), '320px');
+    assert.equal(document.body.classList.contains('keyboard-open'), true);
+
+    // When modern WebView also shrinks/pans visualViewport, composer height stays 524px rather than shrinking twice.
+    vv.height = 524;
+    vv.offsetTop = 120;
+    window.dispatchEvent(new Event('resize'));
+    assert.equal(document.body.style.height, '524px');
+    assert.equal(document.body.style.top, '120px');
+    assert.equal(document.documentElement.style.getPropertyValue('--vv-bottom'), '200px');
+
+    // Closing keyboard restores full viewport height.
+    vv.height = 844;
+    vv.offsetTop = 0;
+    window.__fsHost.insets('24,0,24,0,0,0');
+    assert.equal(document.body.style.height, '844px');
+    assert.equal(document.body.style.top, '0px');
+    assert.equal(document.documentElement.style.getPropertyValue('--vv-bottom'), '0px');
+    assert.equal(document.body.classList.contains('keyboard-open'), false);
+    assert.deepEqual(Array.from(window.__previewErrors), []);
+  } finally { close(); }
+});

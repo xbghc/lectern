@@ -128,17 +128,23 @@ public class MainActivity extends ComponentActivity {
         ViewCompat.setOnApplyWindowInsetsListener(web, (v, windowInsets) -> {
             final Insets bars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            final Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
             v.post(() -> {
                 final int[] at = new int[2];
                 v.getLocationInWindow(at);
                 final View root = v.getRootView();
+                final int bottomGap = root.getHeight() - (at[1] + v.getHeight());
+                final int imeOverlap = Math.max(0, ime.bottom - bottomGap);
                 bridge.setInsets(
                         Math.max(0, bars.top - at[1]),
                         Math.max(0, bars.right - (root.getWidth() - (at[0] + v.getWidth()))),
-                        Math.max(0, bars.bottom - (root.getHeight() - (at[1] + v.getHeight()))),
-                        Math.max(0, bars.left - at[0]));
+                        Math.max(0, bars.bottom - Math.max(bottomGap, ime.bottom)),
+                        Math.max(0, bars.left - at[0]),
+                        imeOverlap,
+                        imeOverlap > 0 ? Math.max(0, v.getHeight() - imeOverlap) : 0);
             });
-            return windowInsets;
+            // 必须继续交给 WebView 自己的 onApplyWindowInsets，否则 Chromium 收不到软键盘与安全区变化。
+            return ViewCompat.onApplyWindowInsets(v, windowInsets);
         });
 
         web.setWebViewClient(new WebViewClient() {

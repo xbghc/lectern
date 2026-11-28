@@ -103,7 +103,7 @@ public class NativeBridge {
      * @JavascriptInterface 的方法跑在 WebView 自己的绑定线程上，在那里碰视图是不行的，
      * 所以由 MainActivity 在主线程量好塞进来，这里只存一份现成的。
      */
-    private volatile String insets = "0,0,0,0";
+    private volatile String insets = "0,0,0,0,0,0";
 
     private TextToSpeech tts;
     private boolean ttsReady;
@@ -781,10 +781,11 @@ public class NativeBridge {
     /* ==================== 安全区 ==================== */
 
     /** 主线程调用。值没变就不推：转屏、软键盘、分屏都会重新派发一遍 insets。 */
-    void setInsets(int top, int right, int bottom, int left) {
+    void setInsets(int top, int right, int bottom, int left, int ime, int imeViewport) {
         final float density = activity.getResources().getDisplayMetrics().density;
         final String v = px(top, density) + "," + px(right, density)
-                + "," + px(bottom, density) + "," + px(left, density);
+                + "," + px(bottom, density) + "," + px(left, density)
+                + "," + px(ime, density) + "," + px(imeViewport, density);
         if (v.equals(insets)) return;
         insets = v;
         web.evaluateJavascript(

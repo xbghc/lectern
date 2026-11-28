@@ -1,6 +1,6 @@
 import "./boot.ts";
 import { go, navigation } from "./boot.ts";
-import { hostHooks } from "./native.ts";
+import { hostHooks, onHostInsets, visibleViewport } from "./native.ts";
 import { PORT_TRANSLATE, type AskTurn, type Snippet, type TranslatePortOut } from "../types.ts";
 import { CHAT_STORAGE_KEY, readChatThreads, type ChatMessage, type VocabularyThread } from "../lib/vocabularyChat.ts";
 import { createUiTracker, isUiEvent } from "../lib/uiUsage.ts";
@@ -21,6 +21,7 @@ let threads: VocabularyThread[] = [];
 let current: VocabularyThread;
 let cancel: (() => void) | null = null;
 let draftTimer: ReturnType<typeof setTimeout> | undefined;
+let focusTimer: ReturnType<typeof setTimeout> | undefined;
 let writes = Promise.resolve();
 let ready = false;
 let selected: string[] = [];
@@ -196,7 +197,7 @@ document.addEventListener("click", event => {
   const name = (event.target as Element)?.closest<HTMLElement>("[data-track]")?.dataset.track;
   if (isUiEvent(name)) tracker.track(name);
 }, true);
-const leave = async (): Promise<void> => { cancel?.(); clearTimeout(draftTimer); tracker.flush(); await save(); };
+const leave = async (): Promise<void> => { cancel?.(); clearTimeout(draftTimer); clearTimeout(focusTimer); tracker.flush(); await save(); };
 navigation.beforeLeave = leave;
 window.addEventListener("pagehide", () => { void leave(); });
 for (const link of document.querySelectorAll<HTMLAnchorElement>("a[href]")) {
@@ -208,9 +209,37 @@ hostHooks.beforeBack = () => {
   if (history.open) { history.close(); return true; }
   void go("index.html#words"); return true;
 };
-// Android IME may resize only the visual viewport; keep the composer above it.
-const viewport = (): void => { const v = window.visualViewport; document.body.style.height = `${v?.height ?? window.innerHeight}px`; document.body.style.top = `${v?.offsetTop ?? 0}px`; };
-window.visualViewport?.addEventListener("resize", viewport); window.visualViewport?.addEventListener("scroll", viewport); window.addEventListener("resize", viewport); viewport();
+// Keep the composer and word picker above the mobile IME across WebView and browser viewport modes.
+let lastViewportHeight = 0;
+const viewport = (): void => {
+  const pinned = main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+  const { top, height, bottomInset, keyboardOpen } = visibleViewport();
+  if ((window.scrollX || window.scrollY) && typeof window.scrollTo === "function") {
+    try { window.scrollTo(0, 0); } catch { /* non-scrolling host */ }
+  }
+  const root = document.documentElement.style;
+  root.setProperty("--vv-top", `${top}px`);
+  root.setProperty("--vv-height", `${height}px`);
+  root.setProperty("--vv-bottom", `${bottomInset}px`);
+  document.body.style.top = `${top}px`;
+  document.body.style.height = `${height}px`;
+  document.body.style.bottom = "auto";
+  document.body.classList.toggle("keyboard-open", keyboardOpen);
+  if (lastViewportHeight && height < lastViewportHeight && pinned && current?.messages.length) scrollEnd();
+  lastViewportHeight = height;
+};
+const syncFocusViewport = (): void => {
+  viewport();
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(viewport, 120);
+};
+window.visualViewport?.addEventListener("resize", viewport);
+window.visualViewport?.addEventListener("scroll", viewport);
+window.addEventListener("resize", viewport);
+onHostInsets(viewport);
+input.addEventListener("focus", syncFocusViewport);
+$("picker-search").addEventListener("focus", syncFocusViewport);
+viewport();
 
 async function init(): Promise<void> {
   const [words, saved] = await Promise.all([

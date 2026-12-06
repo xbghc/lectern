@@ -782,6 +782,12 @@ export function normalizeVocab(raw: unknown, selection: string): VocabNote[] {
  * 规范化模型输出。缺字段不算失败——译文在就够用，其余允许为 null。
  * `selection` 是用户选中的原文，用来把讲到选区外去的生词挡掉。
  */
+const cleanLemma = (v: string | null): string | null => {
+  if (!v) return null;
+  const cleaned = v.replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 4096);
+  return cleaned || null;
+};
+
 export function normalizeTranslation(raw: unknown, kind: SnippetKind, selection: string): TranslationResult {
   const o = (raw ?? {}) as Record<string, unknown>;
   const translation = str(o["translation"]);
@@ -792,7 +798,7 @@ export function normalizeTranslation(raw: unknown, kind: SnippetKind, selection:
     // 整句不该有词性和音标，模型硬给也丢掉，免得污染卡片
     pos: kind === "sentence" ? null : str(o["pos"]),
     phonetic: kind === "sentence" ? null : str(o["phonetic"]),
-    lemma: kind === "sentence" ? null : hasHan(selection) ? selection.trim() : str(o["lemma"]),
+    lemma: kind === "sentence" ? null : cleanLemma(hasHan(selection) ? selection : str(o["lemma"])),
     // 同一条规矩用在讲解上：整句没有"这个词怎么用"，单词没有"其中的生词"
     usage: kind === "sentence" ? null : str(o["usage"]),
     vocab: kind === "word" ? [] : normalizeVocab(o["vocab"], selection),

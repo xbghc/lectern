@@ -43,7 +43,7 @@ export function validateManifest(input: unknown): ArchiveManifest {
     return { hash, size, mime: safeMime(resource.mime) };
   });
   return {
-    articleId: identifier(raw.articleId, 'articleId'),
+    articleId: identifier(raw.articleId, 'articleId', 4096),
     version: identifier(raw.version, 'version'),
     title: raw.title,
     url,

@@ -53,9 +53,19 @@ button {
   padding: 5px 11px;
   transition: color 120ms, border-color 120ms;
 }
+button[data-act="go"] {
+  background: #18181b;
+  color: #fafafa;
+  border-color: #18181b;
+  font-weight: 500;
+}
 /* 触屏上点过之后 :hover 会一直挂着，所以只给真有悬停的设备；手指用 :active */
-@media (hover: hover) { button:hover { color: #18181b; border-color: #18181b; } }
+@media (hover: hover) {
+  button:hover { color: #18181b; border-color: #18181b; }
+  button[data-act="go"]:hover { background: #27272a; border-color: #27272a; color: #fafafa; }
+}
 button:active { color: #18181b; border-color: #18181b; }
+button[data-act="go"]:active { background: #27272a; border-color: #27272a; color: #fafafa; }
 @media (pointer: coarse) { button { padding: 11px 14px; } }
 .close {
   padding: 5px 8px;
@@ -72,8 +82,13 @@ button:active { color: #18181b; border-color: #18181b; }
   .card { background: #18181b; color: #fafafa; border-color: #27272a;  }
   .sub { color: #a1a1aa; }
   button { background: #09090b; color: #d4d4d8; border-color: #3f3f46; }
+  button[data-act="go"] { background: #fafafa; color: #09090b; border-color: #fafafa; }
   button:active { background: #27272a; color: #fafafa; border-color: #fafafa; }
-  @media (hover: hover) { button:hover { background: #27272a; color: #fafafa; border-color: #fafafa; } }
+  button[data-act="go"]:active { background: #e4e4e7; color: #09090b; border-color: #e4e4e7; }
+  @media (hover: hover) {
+    button:hover { background: #27272a; color: #fafafa; border-color: #fafafa; }
+    button[data-act="go"]:hover { background: #e4e4e7; color: #09090b; border-color: #e4e4e7; }
+  }
   .close { background: transparent; border-color: transparent; }
   .close:active { background: transparent; border-color: transparent; color: #fafafa; }
   @media (hover: hover) { .close:hover { background: transparent; border-color: transparent; color: #fafafa; } }

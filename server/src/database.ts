@@ -197,12 +197,15 @@ export class Database {
     await this.pool.query('INSERT INTO devices(user_id,id) VALUES ($1,$2) ON CONFLICT(user_id,id) DO UPDATE SET last_seen_at=now()', [userId, upload.deviceId]);
     await this.pool.query(`DELETE FROM client_logs WHERE user_id=$1 AND ts < now() - make_interval(days => $2::int)`, [userId, RETENTION_DAYS]);
     if (!upload.entries.length) return 0;
-    const { entries } = upload;
+    const deduped = new Map<string, LogUpload['entries'][number]>();
+    for (const entry of upload.entries) deduped.set(`${entry.kind}\0${entry.key}`, entry);
+    const entries = [...deduped.values()];
     await this.pool.query(
       `INSERT INTO client_logs(user_id,device_id,platform,version,kind,key,ts,payload)
-       SELECT $1,$2,$3,$4,row.kind,row.key,to_timestamp(row.ms/1000.0),row.payload
-       FROM unnest($5::text[],$6::text[],$7::double precision[],$8::jsonb[]) AS row(kind,key,ms,payload)
+       SELECT DISTINCT ON (row.kind,row.key) $1,$2,$3,$4,row.kind,row.key,to_timestamp(row.ms/1000.0),row.payload
+       FROM unnest($5::text[],$6::text[],$7::double precision[],$8::jsonb[]) WITH ORDINALITY AS row(kind,key,ms,payload,ord)
        WHERE row.ms/1000.0 > extract(epoch FROM now()) - $9::int * 86400
+       ORDER BY row.kind,row.key,row.ord DESC
        ON CONFLICT (user_id,device_id,kind,key) DO UPDATE SET payload=EXCLUDED.payload, ts=EXCLUDED.ts,
          platform=EXCLUDED.platform, version=EXCLUDED.version, received_at=now()
        WHERE client_logs.payload IS DISTINCT FROM EXCLUDED.payload`,

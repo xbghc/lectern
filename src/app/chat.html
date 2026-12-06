@@ -23,13 +23,16 @@
     <a id="chat-config" href="options.html#model" hidden>Set up your model connection</a>
   </main>
   <form id="chat-form" class="phone-chat-composer">
-    <label class="visually-hidden" for="chat-input">Send practice message</label><textarea id="chat-input" rows="2" maxlength="1000" placeholder="Try a sentence, or ask about a word…" disabled></textarea>
-    <button id="chat-send" class="primary" type="submit" aria-label="Send message" disabled><span data-icon="send"></span></button>
-    <button id="chat-stop" class="mini" type="button" data-track="chat.stop" hidden>Stop</button>
+    <label class="visually-hidden" for="chat-input">Send practice message</label>
+    <div class="phone-chat-box">
+      <textarea id="chat-input" rows="1" maxlength="1000" placeholder="Try a sentence, or ask about a word…" disabled></textarea>
+      <button id="chat-send" class="primary" type="submit" aria-label="Send message" disabled><span data-icon="send"></span></button>
+      <button id="chat-stop" class="mini" type="button" data-track="chat.stop" hidden>Stop</button>
+    </div>
     <span>Enter to send · Shift + Enter for a new line</span>
   </form>
-  <dialog id="chat-picker" class="phone-word-picker" aria-labelledby="picker-title"><div class="row between"><h2 id="picker-title">Choose your words</h2><button id="picker-close" class="icon-btn" aria-label="Done"><span data-icon="check"></span></button></div><p>Choose 1–3 words from your vocabulary</p><input id="picker-search" type="search" placeholder="Search words or meanings" aria-label="Search words to practice" /><div id="picker-list"></div><p id="picker-count" role="status"></p></dialog>
-  <dialog id="chat-history-dialog" class="chat-history-dialog" aria-labelledby="history-title"><div class="row between"><h2 id="history-title">Practice history</h2><button id="history-close" class="icon-btn" aria-label="Close practice history">×</button></div><p class="phone-chat-history-note">Your latest 20 practices, saved on this device</p><div id="chat-history-list"></div></dialog>
+  <dialog id="chat-picker" class="phone-word-picker" aria-labelledby="picker-title"><div class="row between"><h2 id="picker-title" tabindex="-1" autofocus>Choose your words</h2><button id="picker-close" class="icon-btn" aria-label="Done"><span data-icon="check"></span></button></div><p>Choose 1–3 words from your vocabulary</p><input id="picker-search" type="search" placeholder="Search words or meanings" aria-label="Search words to practice" /><div id="picker-list"></div><p id="picker-count" role="status"></p></dialog>
+  <dialog id="chat-history-dialog" class="chat-history-dialog" aria-labelledby="history-title"><div class="row between"><h2 id="history-title" tabindex="-1" autofocus>Practice history</h2><button id="history-close" class="icon-btn" aria-label="Close practice history"><span data-icon="close"></span></button></div><p class="phone-chat-history-note">Your latest 20 practices, saved on this device</p><div id="chat-history-list"></div></dialog>
   <script src="chat.js"></script>
 </body>
 </html>

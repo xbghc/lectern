@@ -8,11 +8,12 @@ import type {
   TranslateRequest,
   VocabularyChatRequest,
 } from "../../types.ts";
-import { LlmError, askStream, assist, translate, translateStream, callMessagesStream } from "../../lib/llm.ts";
+import { DEFAULT_LLM } from "../../types.ts";
+import { LlmError, askStream, assist, callMessages, callMessagesStream, translate, translateStream } from "../../lib/llm.ts";
 import { buildVocabularyChatPrompt, normalizeChatRequest, VOCABULARY_CHAT_SYSTEM, CHAT_ANSWER_CHARS } from "../../lib/vocabularyChat.ts";
 import type { AssistMode } from "../../types.ts";
 import { addSnippet, getSnippets } from "./vocab.ts";
-import { getLlmConfig } from "../../core/background/llm.ts";
+import { getLlmConfig, getQaLlmConfig, resolveQaLlmConfig } from "../../core/background/llm.ts";
 import { type FailureContext, later, recordCall, recordFailure, recordTiming } from "../../background/llmLog.ts";
 import type { TranslationBackendTiming } from "../../lib/translationDiagnostics.ts";
 import { assertDataIdentity, dataIdentity, onDataReset } from "../../sync/storage.ts";
@@ -102,12 +103,11 @@ export interface StreamHandle {
 async function runStream(req: TranslateRequest, key: string, e: Live): Promise<TranslateReply> {
   const start = performance.now();
   const metrics = e.timing;
-  const identity = await dataIdentity();
-  const config = await getLlmConfig();
-  metrics.configMs = performance.now() - start;
-  const modelStart = performance.now();
+  let identity = "";
+  let config: LlmConfig = DEFAULT_LLM;
+  let modelStart = start;
   const context = (): FailureContext => ({
-    dataIdentity: identity,
+    ...(identity ? { dataIdentity: identity } : {}),
     source: "translate",
     request: {
       kind: req.kind,
@@ -121,6 +121,11 @@ async function runStream(req: TranslateRequest, key: string, e: Live): Promise<T
     partialShown: Boolean(e.last?.translation),
   });
   try {
+    identity = await dataIdentity();
+    config = await getLlmConfig();
+    metrics.configMs = performance.now() - start;
+    modelStart = performance.now();
+    if (e.ctrl.signal.aborted) throw new LlmError("Canceled", "abort");
     const hit = cache.get(key);
     if (hit) {
       // Local deletion and remote tombstones both invalidate a memoized translation.
@@ -206,6 +211,10 @@ export function streamTranslate(req: TranslateRequest, onPartial: (p: PartialTra
   const key = keyOf(req);
 
   let entry = live.get(key);
+  if (entry?.ctrl.signal.aborted) {
+    live.delete(key);
+    entry = undefined;
+  }
   const joined = !!entry;
   if (!entry) {
     // 先入表再起跑：runStream 的 finally 会 live.delete(key)，顺序反了就删了个空
@@ -236,7 +245,10 @@ export function streamTranslate(req: TranslateRequest, onPartial: (p: PartialTra
        *
        * 反过来，一个字都没回来就取消，多半是误选或反悔，中断得干脆。
        */
-      if (shared.subs.size === 0 && shared.last === null) shared.ctrl.abort();
+      if (shared.subs.size === 0 && shared.last === null) {
+        if (live.get(key) === shared) live.delete(key);
+        shared.ctrl.abort();
+      }
     },
   };
 }
@@ -264,7 +276,7 @@ export function streamAsk(req: AskRequest, onDelta: (text: string) => void): Ask
 
 async function runAsk(req: AskRequest, onDelta: (text: string) => void, signal: AbortSignal): Promise<AskReply> {
   const identity = await dataIdentity();
-  const config = await getLlmConfig();
+  const config = await getQaLlmConfig();
   try {
     const { text, usage, timing } = await askStream(req, config, onDelta, signal);
     await assertDataIdentity(identity);
@@ -295,7 +307,7 @@ export function streamVocabularyChat(input: VocabularyChatRequest, onDelta: (tex
     let req: VocabularyChatRequest;
     try { req = normalizeChatRequest(input); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error), needsConfig: false }; }
-    const config = await getLlmConfig();
+    const config = await getQaLlmConfig();
     try {
       const all = await getSnippets();
       const words = req.snippetIds.map(id => all.find(s => s.id === id && s.kind !== "sentence"));
@@ -319,7 +331,7 @@ export async function handleAssist(
   input: { key: string; translation: string; originalText: string; context: string; articleTitle: string },
 ): Promise<AssistOutcome> {
   const identity = await dataIdentity();
-  const config = await getLlmConfig();
+  const config = await getQaLlmConfig();
   try {
     const { text, usage, timing } = await assist(mode, input, config);
     await assertDataIdentity(identity);
@@ -331,10 +343,11 @@ export async function handleAssist(
   }
 }
 
-/** 设置页的「测试连接」。故意用一句极短的输入，别为了测连通烧 token。 */
+/** 设置页的「测试连接」。故意用一句极短的输入，别为了测连通烧 token；启用了独立问答模型时一并验证。 */
 export async function testConnection(): Promise<{ ok: boolean; error?: string; model?: string }> {
   const identity = await dataIdentity();
   const config = await getLlmConfig();
+  let translationLabel: string;
   try {
     const { result, usage, timing } = await translate(
       // 测连通不需要讲解，别为了一次握手多烧半份输出
@@ -352,8 +365,29 @@ export async function testConnection(): Promise<{ ok: boolean; error?: string; m
     // 测连通不记用量（见上），但耗时要记——它本来就是用来量延迟的那一下
     await assertDataIdentity(identity);
     later(() => recordTiming("test", config, timing, usage, null, identity));
-    return { ok: true, model: `${config.model} → ${result.translation}` };
+    translationLabel = `${config.model} → ${result.translation}`;
   } catch (err) {
-    return { ok: false, error: report(err, config, { source: "test", request: { text: "hello" }, dataIdentity: identity }, false).error };
+    return { ok: false, error: report(err, config, { source: "test", request: { text: "hello", role: "translation" }, dataIdentity: identity }, false).error };
+  }
+
+  if (!config.qa?.enabled) return { ok: true, model: translationLabel };
+  const qaConfig = resolveQaLlmConfig(config);
+  const sameCall = qaConfig.protocol === config.protocol
+    && qaConfig.baseUrl === config.baseUrl
+    && qaConfig.model === config.model
+    && qaConfig.apiKey === config.apiKey
+    && qaConfig.thinking === config.thinking
+    && qaConfig.thinkingEffort === config.thinkingEffort;
+  if (sameCall) return { ok: true, model: `Translation & Q&A: ${translationLabel}` };
+
+  try {
+    const qaRes = await callMessages(qaConfig, "Reply briefly in Chinese in at most 4 words.", "hello");
+    await assertDataIdentity(identity);
+    later(() => recordTiming("test", qaConfig, qaRes.timing, qaRes.usage, null, identity));
+    const reply = qaRes.text.trim().slice(0, 40) || "OK";
+    return { ok: true, model: `Translation: ${translationLabel}; Q&A: ${qaConfig.model} → ${reply}` };
+  } catch (err) {
+    const qaError = report(err, qaConfig, { source: "test", request: { text: "hello", role: "qa" }, dataIdentity: identity }, false).error;
+    return { ok: false, error: `Q&A model: ${qaError}` };
   }
 }

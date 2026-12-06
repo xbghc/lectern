@@ -2,54 +2,190 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Words on this page</title>
     <link rel="stylesheet" href="popup.css" />
     <style>
-      body { width: auto; padding: 12px 14px 40px; }
-      h1 { font-size: 14px; margin: 0 0 2px; }
-      #where { color: var(--muted-foreground); font-size: 11px; margin: 0 0 12px; font-family: var(--sans);
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      /* Vocabulary cards share the neutral component theme. */
+      html, body { height: 100%; margin: 0; }
+      body {
+        width: auto;
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        padding: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--sans);
+      }
+      .sp-header {
+        flex-shrink: 0;
+        padding: 14px 16px 12px;
+        border-bottom: 1px solid var(--line);
+        background: var(--card);
+      }
+      .sp-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+      .sp-count {
+        font-size: 11px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--muted);
+        color: var(--muted-foreground);
+      }
+      #where {
+        color: var(--muted-foreground);
+        font-size: 11.5px;
+        margin: 4px 0 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #where:empty { display: none; }
+      .sp-body {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        padding: 14px 16px;
+      }
       .item {
         border: 1px solid var(--line);
-        border-radius: var(--radius-sm); background: var(--card);
-        padding: 16px; margin-bottom: 12px; box-shadow: var(--shadow-sm);
+        border-radius: var(--radius-md);
+        background: var(--card);
+        padding: 14px 15px;
+        margin-bottom: 10px;
+        box-shadow: var(--shadow-sm);
       }
-      .item .t { font-weight: 600; word-break: break-word; font-size: 15px; }
-      .item .m { color: var(--muted-foreground); font-size: 11px; margin-top: 1px; }
-      .item .tr { margin-top: 5px; font-size: 14px; }
-      .item .n { color: var(--fg-soft); font-size: 12.5px; line-height: 1.75; margin-top: 5px; }
-      .item .u { color: var(--fg-soft); font-size: 12.5px; line-height: 1.75; margin-top: 5px; }
+      .item:last-child { margin-bottom: 0; }
+      .item-head {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 4px 8px;
+      }
+      .item .t { font-weight: 600; word-break: break-word; font-size: 15.5px; }
+      .item .m { color: var(--muted-foreground); font-size: 11.5px; }
+      .item .sp-status {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        color: var(--ok);
+      }
+      .item .sp-status::before {
+        content: "";
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--ok);
+      }
+      .item .tr { margin-top: 5px; font-size: 14px; line-height: 1.5; }
+      .item .ctx {
+        margin: 8px 0 0;
+        padding-left: 10px;
+        border-left: 2px solid var(--line);
+        color: var(--muted-foreground);
+        font-size: 12.5px;
+        line-height: 1.65;
+      }
+      .item .n { color: var(--fg-soft); font-size: 12.5px; line-height: 1.7; margin-top: 7px; }
+      .item .u { color: var(--fg-soft); font-size: 12.5px; line-height: 1.7; margin-top: 5px; }
       .item .u::before { content: "Usage · "; color: var(--muted-foreground); font-size: 11px; }
-      .item .vocab { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--line); }
+      .item .vocab { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); }
       .item .v + .v { margin-top: 6px; }
       .item .vw { font-weight: 600; font-size: 13px; }
       .item .vm { color: var(--muted-foreground); font-size: 11px; margin-left: 6px; }
       .item .vd { font-size: 12.5px; line-height: 1.7; }
       .item .vn { color: var(--muted-foreground); font-size: 11.5px; line-height: 1.7; }
-      /* 可点朗读的音标 */
       .ph { cursor: pointer; border-bottom: 1px dotted currentColor; }
-      .ph:hover { color: var(--primary); }
-      /* pre-line：空状态那两句话是用换行分开的，不写这条就挤成一行 */
-      .empty { color: var(--muted-foreground); text-align: center; padding: 40px 8px; line-height: 1.8; white-space: pre-line; }
-      .foot button:disabled { opacity: 0.45; cursor: default; }
-      .foot { margin-top: 14px; display: flex; gap: 8px; }
-      .foot button {
-        font-family: var(--sans); font-size: 11.5px; cursor: pointer; padding: 4px 10px;
-        border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--bg); color: var(--muted-foreground);
+      @media (hover: hover) { .ph:hover { color: var(--primary); } }
+      .sp-empty-wrap {
+        min-height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 32px 16px;
+        gap: 10px;
       }
-      .foot button:hover { border-color: var(--primary); color: var(--primary); }
+      .sp-empty-icon {
+        width: 38px;
+        height: 38px;
+        display: grid;
+        place-items: center;
+        border-radius: var(--radius-md);
+        border: 1px solid var(--line);
+        background: var(--card);
+        color: var(--muted-foreground);
+      }
+      .sp-empty-icon .ui-icon { width: 18px; height: 18px; }
+      .empty {
+        color: var(--muted-foreground);
+        text-align: center;
+        padding: 0;
+        font-size: 12.5px;
+        line-height: 1.7;
+        white-space: pre-line;
+        max-width: 260px;
+      }
+      .foot {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 16px;
+        border-top: 1px solid var(--line);
+        background: var(--card);
+      }
+      .sp-open-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 6px 0;
+        border: 0;
+        background: none;
+        color: var(--fg);
+        font: 500 12px var(--sans);
+        cursor: pointer;
+      }
+      .sp-open-btn .ui-icon { width: 15px; height: 15px; color: var(--muted-foreground); }
+      @media (hover: hover) { .sp-open-btn:hover { color: var(--primary); } }
+      .sp-refresh-btn {
+        min-height: 30px;
+        padding: 5px 11px;
+        font-size: 11.5px;
+      }
     </style>
     <link rel="stylesheet" href="theme.css" />
   </head>
   <body>
-    <h1>Words on this page</h1>
-    <p id="where"></p>
-    <div id="list"></div>
-    <div class="foot">
-      <button id="open-dash">Open full workspace</button>
-      <button id="refresh">Refresh</button>
-    </div>
+    <header class="sp-header">
+      <div class="sp-title-row">
+        <h1>Words on this page</h1>
+        <span id="sp-count" class="sp-count" hidden></span>
+      </div>
+      <p id="where"></p>
+    </header>
+    <main id="list" class="sp-body"></main>
+    <footer class="foot">
+      <button id="open-dash" type="button" class="sp-open-btn">
+        <span data-icon="words"></span>
+        <span>Open full workspace</span>
+        <span data-icon="arrow"></span>
+      </button>
+      <button id="refresh" type="button" class="secondary sp-refresh-btn">Refresh</button>
+    </footer>
     <script src="sidepanel.js"></script>
   </body>
 </html>

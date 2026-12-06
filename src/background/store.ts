@@ -1,5 +1,5 @@
 import { hostnameOf, isUrlExcluded, matchesUrlRule, matchesUrlRules, normalizeUrl } from "../lib/url.ts";
-import { localStorage, hasSyncStorage, resetLocal, syncDriver, withDataLock, projectRecords, notifyDataReset, assertDataIdentity, trackChanges, notifyLocalMutation } from "../sync/storage.ts";
+import { localStorage, hasSyncStorage, resetLocal, syncDriver, withDataLock, projectRecords, notifyDataReset, assertDataIdentity, trackChanges, notifyLocalMutation, foldOutbox } from "../sync/storage.ts";
 import { mergeRecord, recordKey, validateRecord, object } from "../sync/protocol.ts";
 import type { SyncRecord } from "../sync/protocol.ts";
 import type {
@@ -85,9 +85,13 @@ export async function updateLocalOnly(keys: readonly string[], change: (values: 
   });
 }
 
-async function getStoredSettings(): Promise<Settings> {
+async function getRawStoredSettings(): Promise<Stored> {
   const got = await local().get(KEY_SETTINGS);
-  const stored = (got[KEY_SETTINGS] as Partial<Settings> & LegacySettings) ?? {};
+  return (got[KEY_SETTINGS] as Stored | undefined) ?? {};
+}
+
+async function getStoredSettings(): Promise<Settings> {
+  const stored = await getRawStoredSettings();
   return { ...DEFAULT_SETTINGS, ...stored, ...migrate(stored) };
 }
 
@@ -114,7 +118,7 @@ interface LegacySettings {
 function migrate(stored: Stored): Stored {
   return {
     ...migrateSelectionLimit(stored), ...raiseAutoWords(stored),
-    ...(stored.articleExcludedUrls === undefined ? { articleExcludedUrls: stored.excludedDomains ?? [] } : {}),
+    ...(stored.articleExcludedUrls === undefined && stored.excludedDomains !== undefined ? { articleExcludedUrls: stored.excludedDomains } : {}),
   };
 }
 
@@ -167,11 +171,28 @@ function raiseAutoWords(stored: Stored): Stored {
  * 已经打开的标签页当场热更新，不必刷新。
  */
 export async function persistMigrations(): Promise<void> {
-  const got = await local().get(KEY_SETTINGS);
-  const stored = (got[KEY_SETTINGS] as Stored) ?? {};
+  const stored = await getRawStoredSettings();
+  const migrated = migrate(stored);
   const allowed = stored.translationAllowedUrls === undefined ? await seedTranslationAllowlist(stored) : null;
-  if (Object.keys(migrate(stored)).length === 0 && allowed === null) return;
-  await setSettings(allowed === null ? {} : { translationAllowedUrls: allowed });
+  if (Object.keys(migrated).length === 0 && allowed === null) return;
+  await serialize(async () => {
+    const current = await getRawStoredSettings();
+    const nextMigrated = migrate(current);
+    const nextAllowed = current.translationAllowedUrls === undefined ? allowed : null;
+    if (Object.keys(nextMigrated).length === 0 && nextAllowed === null) return;
+    const next = { ...current, ...nextMigrated, ...(nextAllowed === null ? {} : { translationAllowedUrls: nextAllowed }) };
+    if (hasSyncStorage()) {
+      await syncDriver().update(state => {
+        const before = structuredClone(state.data);
+        state.data[KEY_SETTINGS] = structuredClone(next);
+        trackChanges(state, before, state.data, true);
+        projectRecords(state);
+      });
+      await notifyLocalMutation([KEY_SETTINGS]);
+    } else {
+      await local().set({ [KEY_SETTINGS]: next });
+    }
+  });
 }
 
 /**
@@ -193,9 +214,11 @@ async function seedTranslationAllowlist(stored: Stored): Promise<string[]> {
 
 export async function setSettings(patch: Partial<Settings>): Promise<Settings> {
   return serialize(async () => {
-    const merged = { ...(await getStoredSettings()), ...editableReadingPatch(patch) };
-    await local().set({ [KEY_SETTINGS]: merged });
-    return { ...merged, ...resolveReadingSettings(merged) };
+    const raw = await getRawStoredSettings();
+    const stored = { ...raw, ...migrate(raw), ...editableReadingPatch(patch) };
+    await local().set({ [KEY_SETTINGS]: stored });
+    const full = { ...DEFAULT_SETTINGS, ...stored };
+    return { ...full, ...resolveReadingSettings(full) };
   });
 }
 
@@ -205,10 +228,17 @@ export async function setSettings(patch: Partial<Settings>): Promise<Settings> {
  */
 export async function updateSettings(change: (current: Settings) => Partial<Settings>): Promise<Settings> {
   return serialize(async () => {
-    const current = await getStoredSettings();
-    const merged = { ...current, ...editableReadingPatch(change({ ...current, ...resolveReadingSettings(current) })) };
-    await local().set({ [KEY_SETTINGS]: merged });
-    return { ...merged, ...resolveReadingSettings(merged) };
+    const raw = await getRawStoredSettings();
+    const migrated = { ...raw, ...migrate(raw) };
+    const current = { ...DEFAULT_SETTINGS, ...migrated };
+    const candidate = editableReadingPatch(change({ ...current, ...resolveReadingSettings(current) }));
+    const delta = Object.fromEntries(Object.entries(candidate).filter(([k, v]) =>
+      k in migrated || JSON.stringify(v) !== JSON.stringify((current as unknown as Record<string, unknown>)[k]),
+    ));
+    const stored = { ...migrated, ...delta };
+    await local().set({ [KEY_SETTINGS]: stored });
+    const full = { ...DEFAULT_SETTINGS, ...stored };
+    return { ...full, ...resolveReadingSettings(full) };
   });
 }
 
@@ -221,11 +251,14 @@ export async function allowTranslationSite(url: string): Promise<Settings> {
   // 不带点的主机名（localhost、内网机器名）写不成域名规则，退一步记整个源
   const rule = host && matchesUrlRule(url, host) ? host : host ? new URL(url).origin : "";
   return serialize(async () => {
-    const current = await getStoredSettings();
+    const raw = await getRawStoredSettings();
+    const migrated = { ...raw, ...migrate(raw) };
+    const current = { ...DEFAULT_SETTINGS, ...migrated };
     if (!rule || matchesUrlRules(url, current.translationAllowedUrls)) return { ...current, ...resolveReadingSettings(current) };
-    const merged = { ...current, translationAllowedUrls: [...current.translationAllowedUrls, rule] };
-    await local().set({ [KEY_SETTINGS]: merged });
-    return { ...merged, ...resolveReadingSettings(merged) };
+    const stored = { ...migrated, translationAllowedUrls: [...current.translationAllowedUrls, rule] };
+    await local().set({ [KEY_SETTINGS]: stored });
+    const full = { ...DEFAULT_SETTINGS, ...stored };
+    return { ...full, ...resolveReadingSettings(full) };
   });
 }
 
@@ -472,6 +505,66 @@ export async function commitSession(
 }
 
 /**
+ * 被丢弃的短 session（时长小于 minSessionMs）虽然不入 session 表，但其中已累计的段落停留、
+ * 已读段落和触底状态不应一并丢弃——例如快速读完最后一段并关闭标签页时仍应保留段落进度并判定完成。
+ */
+export async function commitParagraphProgress(
+  articleId: string,
+  paragraphs: Array<{ index: number; hash: string; words: number; firstSeenTs: number; dwellMs: number }>,
+  reachedBottom = false,
+  endTs = Date.now(),
+  expectedIdentity?: string,
+): Promise<void> {
+  if (paragraphs.length === 0 && !reachedBottom) return;
+  await serialize(async () => {
+    if (expectedIdentity !== undefined) await assertDataIdentity(expectedIdentity);
+    if (await isArticleDeleted(articleId)) return;
+    const articles = await getArticles();
+    const writes: Record<string, unknown> = {};
+    const a = articles[articleId];
+
+    if (paragraphs.length > 0) {
+      const existing = await getParagraphs(articleId);
+      const byHash = new Map(existing.map((r) => [r.hash, r]));
+      for (const p of paragraphs) {
+        const prev = byHash.get(p.hash);
+        if (prev) {
+          prev.index = p.index;
+          prev.words = p.words;
+          prev.dwellMs += p.dwellMs;
+          if (p.firstSeenTs > 0 && (prev.firstSeenTs === 0 || p.firstSeenTs < prev.firstSeenTs)) {
+            prev.firstSeenTs = p.firstSeenTs;
+          }
+        } else {
+          byHash.set(p.hash, { ...p });
+        }
+      }
+      const merged = [...byHash.values()].sort((x, y) => x.index - y.index);
+      writes[paraKey(articleId)] = merged;
+      if (a) {
+        const read = merged.filter((r) => r.firstSeenTs > 0);
+        a.readParagraphCount = read.length;
+        a.wordsRead = read.reduce((n, r) => n + r.words, 0);
+      }
+    }
+
+    if (a) {
+      const settings = await getSettings();
+      a.lastSeenTs = Math.max(a.lastSeenTs, endTs);
+      if (reachedBottom) a.reachedBottom = true;
+      if (!a.finished && a.manualFinished?.value !== false && isFinished({ ...a, finishRatio: settings.finishRatio })) {
+        a.finished = true;
+        a.finishedTs = endTs;
+        Object.assign(writes, await articleCardWrites(a.id, true, endTs));
+      }
+      writes[KEY_ARTICLES] = prune(articles);
+    }
+
+    if (Object.keys(writes).length > 0) await local().set(writes);
+  });
+}
+
+/**
  * content script 在页内判定读完时调用。
  *
  * 和 `setFinished` 分开：那个是手动语义，无条件重置 `finishedTs`，取消分支还清
@@ -589,9 +682,23 @@ export async function exportAll(): Promise<ExportBundle> {
       protocol: llm.protocol,
       baseUrl: llm.baseUrl,
       model: llm.model,
+      thinking: llm.thinking,
+      thinkingEffort: llm.thinkingEffort,
       maxTokens: llm.maxTokens,
       timeoutMs: llm.timeoutMs,
       apiKeySet: llm.apiKey.length > 0,
+      ...(llm.qa ? {
+        qa: {
+          enabled: llm.qa.enabled,
+          provider: llm.qa.provider,
+          protocol: llm.qa.protocol,
+          baseUrl: llm.qa.baseUrl,
+          model: llm.qa.model,
+          thinking: llm.qa.thinking,
+          thinkingEffort: llm.qa.thinkingEffort,
+          apiKeySet: llm.qa.apiKey.length > 0,
+        },
+      } : {}),
     },
   };
 }
@@ -693,9 +800,26 @@ export async function importBundle(raw: unknown): Promise<ImportOutcome> {
         importSnapshots("article", incoming.articleCards, before.articleCards);
         state.data.reviewBases = bases;
         trackChanges(state, previousData, state.data);
+        const alignedKeys = new Set<string>();
+        for (const record of history) {
+          if (!record.articleId || record.deleted) continue;
+          const parent = state.records[recordKey({ type: "article", id: record.articleId })];
+          if (!parent || parent.deleted || parent.generation === record.generation) continue;
+          const key = recordKey(record), held = state.records[key];
+          if (!held || held.deleted || held.generation === parent.generation) continue;
+          const aligned: SyncRecord = {
+            ...held,
+            generation: parent.generation,
+            stamp: { counter: ++state.counter, deviceId: state.deviceId },
+          };
+          state.records[key] = aligned;
+          state.outbox.push({ opId: crypto.randomUUID(), record: aligned });
+          alignedKeys.add(key);
+        }
+        if (alignedKeys.size > 0) foldOutbox(state, alignedKeys);
         projectRecords(state);
       });
-      await notifyLocalMutation();
+      await notifyLocalMutation([KEY_ARTICLES, KEY_SESSIONS, KEY_SNIPPETS, KEY_CARDS, KEY_ARTICLE_CARDS]);
     } else await local().set(writes);
     return { ok: true, report, message: describeReport(report) };
   });

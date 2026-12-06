@@ -79,7 +79,7 @@ function renderFocus(): void {
   const trend = el('section', { class: 'focus-trend' }, [el('div', { class: 'focus-section-heading' }, [el('h3', {}, ["Last 7 days"]), weekTotal]), weekChart(activity)]);
   const overview = el('div', { class: 'focus-overview' }, [heading, facts, current, sessionTimeline(activity, selected), trend]);
   if (state?.tracked) {
-    const detail = el('details', { class: 'page-detail' }, [el('summary', {}, ["Current article and reading progress"])]);
+    const detail = el('details', { class: 'page-detail' }, [el('summary', {}, ["Current article and reading progress", icon('chevron')])]);
     detail.open = detailOpen;
     const pct = state.trackedWords ? Math.min(100, Math.round((state.wordsRead ?? 0) / state.trackedWords * 100)) : 0;
     detail.append(el('h2', {}, [state.title || "Current article"]), el('p', { class: 'muted small' }, [`Read ${pct}% · ${state.wordsRead ?? 0} / ${state.trackedWords ?? 0} words`]), archiveControl());
@@ -94,6 +94,7 @@ function renderFocus(): void {
     const fresh = readingActivity(sessions, Date.now(), state);
     total.textContent = minutes(fresh.today.totalMs);
     const difference = fresh.today.totalMs - fresh.yesterday.totalMs;
+    delta.classList.toggle('is-positive', difference > 0);
     delta.replaceChildren(`${difference >= 0 ? '+' : '−'}${minutes(Math.abs(difference))}`, el('span', {}, [" min"]));
     longest.textContent = formatDuration(fresh.longestMs);
     const seconds = state?.activeSince ? Math.max(0, Math.floor((Date.now() - state.activeSince) / 1000)) : 0;
@@ -148,17 +149,21 @@ function renderTranslation(): void {
   if (state?.screenshot === 'available') shortcuts.append(button("Screenshot translation", () => { void askPage({ type: 'page:screenshot' }).finally(() => window.close()); }));
   shortcuts.append(button(globallyEnabled ? "Open vocabulary" : "Translation settings", () => globallyEnabled ? openDashboard('words') : void chrome.runtime.openOptionsPage(), 'text-btn'));
   feature.append(shortcuts);
-  const panel = button("Words on this page", () => {
+  const panel = el('button', { type: 'button', class: 'popup-panel-link', id: 'open-panel' }, [
+    el('span', {}, [icon('words'), "Words on this page"]),
+    icon('arrow'),
+  ]);
+  panel.addEventListener('click', () => {
     if (currentWindowId === null) return;
     // sidePanel.open must stay in the synchronous user gesture.
     void chrome.sidePanel.open({ windowId: currentWindowId }).then(() => window.close()).catch(error => {
       feature.append(el('p', { role: 'alert' }, [reasonOf(error)]));
     });
-  }, 'text-btn');
-  panel.id = 'open-panel'; feature.append(panel);
+  });
+  feature.append(panel);
   if (state && !state.tracked) feature.append(archiveControl());
   if (!rules) {
-    rules = el('details', { class: 'rulechat-wrap', id: 'rule-chat' }, [el('summary', {}, ["Edit blocklists and allowlists in plain language"])]);
+    rules = el('details', { class: 'rulechat-wrap', id: 'rule-chat' }, [el('summary', {}, ["Edit blocklists and allowlists in plain language", icon('chevron')])]);
     rules.append(ruleChatBox({ pageUrl: async () => activeTab?.url, onApplied: () => { setTimeout(() => void refresh(), 400); } }));
   }
   root.replaceChildren(feature, rules);

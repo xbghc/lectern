@@ -4,7 +4,7 @@ import type { TranslateRequest } from "../src/types.ts";
 import { bookkeepingSettled, getLlmLog, getLlmTimings } from "../src/background/llmLog.ts";
 import { getUsage, setLlmConfig } from "../src/core/background/llm.ts";
 import { updateLocalOnly } from "../src/background/store.ts";
-import { streamTranslate } from "../src/features/translation/translate.ts";
+import { handleAssist, streamAsk, streamTranslate, streamVocabularyChat, testConnection } from "../src/features/translation/translate.ts";
 import { freshState, installStorage, memoryDriver, onLocalMutation } from "../src/sync/storage.ts";
 import { LEGACY_MINIMAX } from "../src/types.ts";
 import { judgeSelection } from "../src/lib/lang.ts";
@@ -148,6 +148,110 @@ test("两次都坏：照旧报错，但烧掉的 token 照实记——早先解�
   assert.deepEqual([t!.failedKind, t!.attempts, t!.outputTokens], ["parse", 2, 160]);
   const [f] = await getLlmLog();
   assert.equal(f!.recovered, undefined, "人真撞上的失败没有这个标记");
+});
+
+test("独立问答模型：翻译走主模型，追问、生词对话与复习讲解走问答模型，测试连接同时校验两端", async () => {
+  await setLlmConfig({
+    provider: "openai",
+    protocol: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-5.4-mini",
+    apiKey: "sk-trans",
+    thinking: "disabled",
+    consentAt: 1,
+    qa: {
+      enabled: true,
+      provider: "anthropic",
+      protocol: "anthropic",
+      baseUrl: "https://api.anthropic.com/v1",
+      model: "claude-sonnet-5-5",
+      apiKey: "sk-qa",
+      thinking: "enabled",
+      thinkingEffort: "high",
+    },
+  });
+
+  const calls: Array<{ url: string; model: unknown; auth: string | null; xKey: string | null; body: Record<string, unknown> }> = [];
+  const enc = new TextEncoder();
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    calls.push({ url, model: body.model, auth: headers.get("authorization"), xKey: headers.get("x-api-key"), body });
+    if (url.endsWith("/chat/completions")) {
+      if (body.stream) {
+        const sse = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: GOOD }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+        return new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(sse)); c.close(); } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: GOOD }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+    }
+    if (body.stream) {
+      const sse = [
+        `data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 12 } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "问答模型的详细解答" } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join("");
+      return new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(sse)); c.close(); } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ content: [{ type: "text", text: "好的" }], stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 4 } }), { status: 200 });
+  }) as typeof fetch;
+
+  // 1. 划词翻译走 OpenAI 翻译模型（关闭思考）
+  const tr = await streamTranslate(req(), () => {}).done;
+  assert.ok(tr.ok);
+  assert.equal(calls[0]!.url, "https://api.openai.com/v1/chat/completions");
+  assert.equal(calls[0]!.model, "gpt-5.4-mini");
+  assert.equal(calls[0]!.auth, "Bearer sk-trans");
+  assert.equal(calls[0]!.body.reasoning_effort, "none");
+
+  // 2. 浮层追问走 Anthropic 问答模型（开启 adaptive thinking + high 强度）
+  const ask = await streamAsk({
+    text: "tightrope",
+    kind: "word",
+    translation: "钢丝",
+    contextNote: "比喻保持平衡。",
+    context: "on a tightrope",
+    articleTitle: "T",
+    question: "这里有什么修辞效果？",
+    history: [],
+  }, () => {}).done;
+  assert.ok(ask.ok && ask.text === "问答模型的详细解答");
+  assert.equal(calls[1]!.url, "https://api.anthropic.com/v1/messages");
+  assert.equal(calls[1]!.model, "claude-sonnet-5-5");
+  assert.equal(calls[1]!.xKey, "sk-qa");
+  assert.deepEqual(calls[1]!.body.thinking, { type: "adaptive" });
+  assert.deepEqual(calls[1]!.body.output_config, { effort: "high" });
+
+  // 3. 生词对话走问答模型
+  const chat = await streamVocabularyChat({
+    snippetIds: [tr.snippet.id],
+    question: "帮我造个句",
+    history: [],
+  }, () => {}).done;
+  assert.ok(chat.ok);
+  assert.equal(calls[2]!.model, "claude-sonnet-5-5");
+  assert.equal(calls[2]!.xKey, "sk-qa");
+
+  // 4. 复习卡片讲解/出题走问答模型
+  const assistRes = await handleAssist("explain", {
+    key: "tightrope",
+    translation: "钢丝",
+    originalText: "on a tightrope",
+    context: "on a tightrope",
+    articleTitle: "T",
+  });
+  assert.ok(assistRes.ok && assistRes.text === "好的");
+  assert.equal(calls[3]!.model, "claude-sonnet-5-5");
+  assert.equal(calls[3]!.xKey, "sk-qa");
+
+  // 5. 测试连接同时验证翻译模型与问答模型
+  const tested = await testConnection();
+  assert.equal(tested.ok, true);
+  assert.match(tested.model!, /Translation: gpt-5\.4-mini.*Q&A: claude-sonnet-5-5/);
+  assert.equal(calls[4]!.model, "gpt-5.4-mini");
+  assert.equal(calls[5]!.model, "claude-sonnet-5-5");
+  await bookkeepingSettled();
 });
 
 test("有状态库时：记账走本机专用的直写，不进 outbox、不催同步；只有划词那一笔照常排同步", async () => {

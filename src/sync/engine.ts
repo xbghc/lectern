@@ -296,7 +296,7 @@ async function uploadCounts(config:SyncConfig,deviceId:string):Promise<void> {
   if(counting)return;
   counting=true;
   try {
-    const post=(path:string)=>(body:unknown)=>request(config,path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const post=(path:string)=>(body:unknown)=>syncRequest(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)},{config,deviceId});
     const {uploadUiUsage}=await import("../background/uiUsage.ts");
     await uploadUiUsage(post("/v1/usage"),deviceId);
     const {uploadLogs}=await import("../background/logUpload.ts");

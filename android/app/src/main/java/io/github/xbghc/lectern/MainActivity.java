@@ -418,13 +418,16 @@ public class MainActivity extends ComponentActivity {
     }
 
     void goBack() {
+        String url = web.getUrl();
+        if (url == null || url.startsWith(INDEX)) {
+            finish();
+            return;
+        }
         if (web.canGoBack()) {
             web.goBack();
             return;
         }
-        String url = web.getUrl();
-        if (url == null || url.startsWith(INDEX)) finish();
-        else web.loadUrl(INDEX);
+        web.loadUrl(INDEX);
     }
 
     @Override

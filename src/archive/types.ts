@@ -97,11 +97,17 @@ export async function readArchiveBytes(response: Response, limit = MAX_RESOURCE_
 
 /** Only image attributes are replaced. Missing images never retain network URLs. */
 export function rewriteArchiveImages(html: string, hashes: ReadonlyMap<string, string>): string {
-  return html.replace(/<img\b[^>]*>/gi, tag => {
-    const src = /\bsrc="([^"]*)"/i.exec(tag);
-    const url = src?.[1]?.replace(/&amp;/g, "&").replace(/&quot;/g, '"');
+  return html.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, tag => {
+    const src = /\bsrc=(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const raw = src?.[1] ?? src?.[2];
+    const url = raw
+      ?.replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
     const hash = url ? hashes.get(url) : undefined;
     if (!hash || !ARCHIVE_HASH.test(hash)) return "<span>(Image not saved)</span>";
-    return tag.replace(/\bsrc="[^"]*"/i, `src="fs-blob:${hash}"`);
+    return tag.replace(/\bsrc=(?:"[^"]*"|'[^']*')/i, `src="fs-blob:${hash}"`);
   });
 }

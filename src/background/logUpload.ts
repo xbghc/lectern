@@ -1,4 +1,4 @@
-import { localStorage } from "../sync/storage.ts";
+import { dataIdentity, hasSyncStorage, localStorage, syncDriver } from "../sync/storage.ts";
 import { hashText } from "../lib/hash.ts";
 import { getLlmLog, getLlmTimings } from "./llmLog.ts";
 import { getAppErrors, getFetchLog } from "./appLog.ts";
@@ -74,21 +74,39 @@ function version(): string {
  */
 export async function uploadLogs(post: (body: LogUpload) => Promise<unknown>, deviceId: string, now = Date.now()): Promise<void> {
   try {
+    const identity = hasSyncStorage() ? deviceId : await dataIdentity();
+    const syncActive = async (): Promise<boolean> => {
+      if (!hasSyncStorage()) return true;
+      const live = await syncDriver().read();
+      return live.deviceId === deviceId && live.config.enabled && Boolean(live.config.token);
+    };
+    if (!(await syncActive())) return;
     const state = normalize((await local().get(KEY_LOG_UPLOAD))[KEY_LOG_UPLOAD]);
     if (now < state.nextUploadAt) return;
     const current = await collect();
     const sent = new Set(state.sent);
     const pending = current.filter((item) => !sent.has(item.id));
     if (pending.length === 0) return;
+    const deduped = new Map<string, { kind: LogKind; entry: unknown }>();
+    for (const item of pending) {
+      const traceId = item.kind === "translation" && item.entry && typeof item.entry === "object"
+        ? (item.entry as { id?: unknown }).id
+        : undefined;
+      const key = typeof traceId === "string" && traceId ? `translation:id:${traceId}` : item.id;
+      deduped.set(key, { kind: item.kind, entry: item.entry });
+    }
+    if (!(await syncActive())) return;
     let next: LogUploadState;
     try {
-      await post({ deviceId, platform: uiPlatform(), version: version(), entries: pending.map(({ kind, entry }) => ({ kind, entry })) });
+      await post({ deviceId, platform: uiPlatform(), version: version(), entries: [...deduped.values()] });
       next = { sent: current.map((item) => item.id), nextUploadAt: 0 };
     } catch (err) {
+      if (!(await syncActive())) return;
       const status = (err as { status?: number }).status;
       next = { sent: state.sent, nextUploadAt: now + (status === 404 ? LOG_UNSUPPORTED_MS : LOG_RETRY_MS) };
     }
-    await updateLocalOnly([KEY_LOG_UPLOAD], () => ({ [KEY_LOG_UPLOAD]: next }));
+    if (!(await syncActive())) return;
+    await updateLocalOnly([KEY_LOG_UPLOAD], () => ({ [KEY_LOG_UPLOAD]: next }), identity);
   } catch {
     /* 见上 */
   }

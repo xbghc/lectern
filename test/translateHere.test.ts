@@ -194,6 +194,10 @@ test("本页暂停独立于白名单和全局开关，bfcache 保留暂停，重
   assert.equal(mouseups, 1);
   assert.equal(restored.state().translation?.enabled, true);
   assert.deepEqual(stored.translationAllowedUrls, ["example.com"]);
+  // 白名单站点上暂停再恢复不应置位本页手动开启标记；从白名单移除后应立即停用
+  push({ ...DEFAULT_SETTINGS, translationAllowedUrls: [] });
+  assert.equal(mouseups, 0, "从白名单移除后，先前仅做过暂停恢复的页面必须停用翻译");
+  assert.equal(restored.state().translation?.enabled, false);
   restored.stop();
 });
 

@@ -92,7 +92,13 @@ export async function checkForUpdate(): Promise<Update | null> {
   if (res.status === 404) throw new Error("This repository has no releases yet");
   if (!res.ok) throw new Error(`GitHub returned ${res.status}`);
   const json: unknown = await res.json();
-  return preview ? readLatestUpdate(json, current) : readUpdate(json, current);
+  const update = preview ? readLatestUpdate(json, current) : readUpdate(json, current);
+  try {
+    localStorage.setItem(KEY_FOUND, JSON.stringify(update ? { tag_name: update.tag, body: update.notes, assets: [update.apk] } : null));
+  } catch {
+    /* Storage failure must not block manual update checks. */
+  }
+  return update;
 }
 
 /**

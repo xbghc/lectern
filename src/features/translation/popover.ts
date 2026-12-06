@@ -390,8 +390,8 @@ export class Popover {
     if (this.box) return this.box;
     const host = document.createElement("div");
     host.id = HOST_ID;
-    // 宿主不参与布局，免得把页面撑出滚动条。定位时冻结成那一刻的视口（见 freeze），浮层挂在里面跟着文档走；
-    // 盖住视口的这一层不接指针。不能加 transform / filter / contain：那会让贴屏幕顶的 fixed 浮层改以宿主为包含块
+    // 宿主不参与布局，始终保持 0×0，免得把页面撑出滚动条（clientWidth/clientHeight 会四舍五入，写回宽高在高分屏或缩放下会溢出视口）。
+    // 定位时把原点钉在那一刻的视口左上角（见 freeze），浮层挂在里面跟着文档走；不能加 transform / filter / contain，否则 fixed 浮层会改以宿主为包含块
     host.style.cssText = "all:initial;position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;overflow-anchor:none;";
     const root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
@@ -500,8 +500,9 @@ export class Popover {
     if (this.actions.presentation === "sheet") { this.frame = null; this.position(); return; }
     const vw = document.documentElement.clientWidth;
     const vh = document.documentElement.clientHeight;
-    const origin = freeze(host, vw, vh);
+    const origin = freeze(host);
     const view = { vw, vh, ox: origin.left, oy: origin.top };
+    box.style.maxWidth = vw > 0 ? `${Math.max(0, vw - 2 * MARGIN)}px` : "";
     const need = Math.min(vh * 0.7, MAX_HEIGHT, expected ?? naturalHeight(box));
     const dock = coarsePointer() ? dockTop() : null;
     const above = rect.top - MARGIN - (dock ?? MARGIN);
@@ -544,6 +545,7 @@ export class Popover {
     if (box && this.actions.presentation === "sheet") {
       const viewport = window.visualViewport;
       const height = viewport?.height ?? window.innerHeight;
+      box.style.maxWidth = "";
       box.style.maxHeight = `${Math.max(120, Math.min(height * .68, 520))}px`;
       box.style.bottom = `${Math.max(0, window.innerHeight - height - (viewport?.offsetTop ?? 0))}px`;
       box.style.top = "auto"; box.style.left = "0"; box.style.transform = "";
@@ -563,12 +565,16 @@ export class Popover {
       f.edge = floor;
     }
     const room = Math.floor(Math.max(0, Math.min(vh * 0.7, MAX_HEIGHT, f.pin === "bottom" ? f.edge - MARGIN : floor - f.edge)));
+    box.style.maxWidth = vw > 0 ? `${Math.max(0, vw - 2 * MARGIN)}px` : "";
     const width = box.offsetWidth;
-    const left = f.dock ? (vw - width) / 2 : Math.min(Math.max(MARGIN, f.left), Math.max(MARGIN, vw - width - MARGIN));
+    const left = f.dock
+      ? (vw - width) / 2
+      : Math.min(Math.max(MARGIN, f.left + this.drift.x), Math.max(MARGIN, vw - width - MARGIN)) - this.drift.x;
     box.style.maxHeight = `${room}px`;
     box.style.left = `${Math.round(left)}px`;
     box.style.top = f.pin === "top" ? `${Math.round(f.edge)}px` : "auto";
-    box.style.bottom = f.pin === "bottom" ? `${Math.round(vh - f.edge)}px` : "auto";
+    // 宿主保持 0×0、顶边在冻结视口原点，所以 absolute 浮层钉下边时相对于宿主底边（即视口顶边）偏移为 -edge
+    box.style.bottom = f.pin === "bottom" ? `${Math.round(f.dock ? vh - f.edge : -f.edge) || 0}px` : "auto";
     box.classList.toggle("scrolls", box.scrollHeight > box.clientHeight);
     this.actions.onPositioned?.(box);
   }
@@ -1021,6 +1027,7 @@ export class Popover {
     const vw = document.documentElement.clientWidth;
     const vh = document.documentElement.clientHeight;
     if (f.dock) {
+      if (vw !== f.vw) { f.vw = vw; this.position(); }
       const b = box.getBoundingClientRect();
       const moved = Math.abs(anchorNow.top - rect.top) >= f.vh * DOCK_CLOSE_RATIO;
       const offscreen = anchorNow.bottom <= 0 || anchorNow.top >= vh;
@@ -1034,6 +1041,7 @@ export class Popover {
     // 半个像素以内是取整误差，不去动它，免得滚动时浮层跟着抖
     this.drift = Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 ? { x: 0, y: 0 } : { x: dx, y: dy };
     box.style.transform = this.drift.x || this.drift.y ? `translate(${this.drift.x}px, ${this.drift.y}px)` : "";
+    if (vw !== f.vw) { f.vw = vw; this.position(); }
     const b = box.getBoundingClientRect();
     if (!b.width || !b.height) return true;
     const shownW = Math.min(b.right, vw) - Math.max(b.left, 0);
@@ -1076,18 +1084,17 @@ function naturalHeight(box: HTMLElement): number {
 }
 
 /**
- * 把宿主摆成此刻的视口：absolute 挂在文档上，之后页面怎么滚，它连同里面的浮层都跟着内容走。
+ * 把宿主的原点钉在此刻的视口左上角：absolute 挂在文档上，之后页面怎么滚，它连同里面的浮层都跟着内容走。
+ * 宿主自身保持 0×0，不写视口宽高，避免取整后的 clientWidth/clientHeight 或后续视口变窄把根文档撑出滚动条。
  * 站点给 html 加了 margin 或 position 时，absolute 的起点不在文档原点，量一次、差多少补多少。
  * 返回宿主此刻的视口矩形（正常就在原点）。
  */
-function freeze(host: HTMLElement, vw: number, vh: number): DOMRect {
+function freeze(host: HTMLElement): DOMRect {
   const view = document.defaultView;
   const x = view?.scrollX ?? 0;
   const y = view?.scrollY ?? 0;
   host.style.left = `${x}px`;
   host.style.top = `${y}px`;
-  host.style.width = `${vw}px`;
-  host.style.height = `${vh}px`;
   const r = host.getBoundingClientRect();
   if (r.left || r.top) {
     host.style.left = `${x - r.left}px`;

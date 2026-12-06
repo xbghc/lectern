@@ -106,6 +106,15 @@ export function normalizeArticle(id: string, raw: unknown): Record<string, any> 
   v.reachedBottom = v.reachedBottom === true;
   return v;
 }
+function normalizeArticleReviewValue(raw: unknown): Record<string, any> {
+  const v = { ...object(raw) };
+  const cleanList = (arr: unknown, max: number): string[] => Array.isArray(arr)
+    ? arr.map(x => String(x ?? "").replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 4096)).filter(Boolean).slice(0, max)
+    : [];
+  if (Array.isArray(v.outline)) v.outline = cleanList(v.outline, 8);
+  if (Array.isArray(v.questions)) v.questions = cleanList(v.questions, 5);
+  return v;
+}
 /**
  * 修队列里已经排着的坏文章。entries() 补的是以后的改动；已经入队的操作里是当时的原样，
  * 而一篇很久没再打开的文章不会再产生新操作，不修就永远卡着。换一个 opId：内容变了，
@@ -115,12 +124,15 @@ export function repairOutbox(state: SyncState): number {
   let repaired = 0;
   state.outbox = state.outbox.map(op => {
     const record = op.record;
-    if (record?.type !== "article" || record.deleted) return op;
+    if ((record?.type !== "article" && record?.type !== "articleReview") || record.deleted) return op;
     try { validateRecord(record); return op; } catch { /* 下面试着补 */ }
-    const fixed = { ...record, value: normalizeArticle(record.id, record.value) };
+    const normalizeValue = record.type === "article"
+      ? (val: unknown) => normalizeArticle(record.id, val)
+      : normalizeArticleReviewValue;
+    const fixed = { ...record, value: normalizeValue(record.value) };
     try { validateRecord(fixed); } catch { return op; }
     const key = recordKey(fixed), held = state.records[key];
-    if (held && !held.deleted && compareStamp(held.stamp, record.stamp) === 0) state.records[key] = { ...held, value: normalizeArticle(held.id, held.value) };
+    if (held && !held.deleted && compareStamp(held.stamp, record.stamp) === 0) state.records[key] = { ...held, value: normalizeValue(held.value) };
     repaired++;
     return { opId: crypto.randomUUID(), record: fixed };
   });
@@ -228,7 +240,10 @@ export function trackChanges(state: SyncState, before: Record<string, any>, afte
     const stamp = {counter:legacy ? 0 : ++state.counter, deviceId:state.deviceId};
     let generation = existing?.generation ?? "initial";
     if (item && existing?.deleted) generation = `${state.deviceId}:${stamp.counter}`;
-    if (e.articleId) generation = state.records[recordKey({type:"article",id:e.articleId})]?.generation ?? generation;
+    if (e.articleId) {
+      const parent = state.records[recordKey({type:"article",id:e.articleId})];
+      if (parent && !parent.deleted) generation = parent.generation;
+    }
     let value = item?.value ?? null;
     if (item && e.type === "paragraph") {
       const dwell = { ...object(object(existing?.value).dwell) };
@@ -407,9 +422,9 @@ export function notifyDataReset(): void {
  */
 export async function notifyProjection(altered=true):Promise<void> {
   const s=await syncDriver().read();
-  if(mirrorProjection)await mirrorProjection({settings:s.data.settings??DEFAULT_SETTINGS,speed:s.data.speed??null});
+  if(mirrorProjection)await mirrorProjection({settings:{...DEFAULT_SETTINGS,...object(s.data.settings)},speed:s.data.speed??null});
   if(!altered)return;
-  if(typeof window!=="undefined") {window.dispatchEvent(new CustomEvent("focus-sync-updated"));return;}
+  if(typeof window!=="undefined") {const EventCtor=window.CustomEvent??CustomEvent;window.dispatchEvent(new EventCtor("focus-sync-updated"));return;}
   // 没有页面开着时 sendMessage 会拒绝（Receiving end does not exist），正常
   try {void (chrome.runtime.sendMessage({type:"sync:updated"} satisfies BgToPage) as Promise<unknown>|undefined)?.catch?.(()=>undefined);} catch { /* 不在扩展里（测试），或扩展正在重载 */ }
 }
@@ -417,9 +432,11 @@ export const localStorage = ():chrome.storage.StorageArea => installed ?? chrome
 export const syncDriver = ():StateDriver => {if(!driver)throw new Error("The local sync database is not ready");return driver;};
 export const hasSyncStorage = ():boolean => Boolean(driver);
 export function onLocalMutation(fn:()=>void):void {changed=fn;}
-export async function notifyLocalMutation(): Promise<void> {
+const QUIET_MUTATION_KEY = /^(?:pos:|p:|t:|rh:|llmUsage$|llmTiming$|llmLog$|translationTraces$|uiUsage$|logUpload$)/;
+export async function notifyLocalMutation(keys?: readonly string[]): Promise<void> {
   changed();
-  if (mirrorProjection) await notifyProjection(false).catch(() => undefined);
+  const altered = !(keys && keys.length > 0 && keys.every(k => QUIET_MUTATION_KEY.test(k)));
+  await notifyProjection(altered).catch(() => undefined);
 }
 export function installStorage(stateDriver:StateDriver, mirror?: (data:Record<string,unknown>)=>Promise<void>, cleanupLegacy?:()=>Promise<void>):void {
   driver=stateDriver;
@@ -431,14 +448,18 @@ export function installStorage(stateDriver:StateDriver, mirror?: (data:Record<st
       const list=typeof keys === "string"?[keys]:Array.isArray(keys)?keys:Object.keys(keys);
       return structuredClone(Object.fromEntries(list.flatMap(k=>data[k]!==undefined?[[k,data[k]]]: typeof keys === "object"&&!Array.isArray(keys)?[[k,keys[k]]]:[])));
     },
-    async set(items:Record<string,unknown>) {await stateDriver.update(state=>{const before=structuredClone(state.data);Object.assign(state.data,structuredClone(items));trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation();},
-    async remove(keys:string|string[]) {await stateDriver.update(state=>{const before=structuredClone(state.data);for(const k of Array.isArray(keys)?keys:[keys])delete state.data[k];trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation();},
+    async set(items:Record<string,unknown>) {await stateDriver.update(state=>{const before=structuredClone(state.data);Object.assign(state.data,structuredClone(items));trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation(Object.keys(items));},
+    async remove(keys:string|string[]) {const list=Array.isArray(keys)?keys:[keys];await stateDriver.update(state=>{const before=structuredClone(state.data);for(const k of list)delete state.data[k];trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation(list);},
     async clear() {await resetLocal();},
   } as unknown as chrome.storage.StorageArea;
 }
 export async function resetLocal():Promise<void> {
   await syncDriver().update(s=>{
-    const keep={settings:s.data.settings,llm:s.data.llm}; Object.assign(s,freshState(keep));trackChanges(s,{},s.data);
+    const hadAccount=Boolean(s.config.userId);
+    const keptSettings=s.data.settings!==undefined?{...object(s.data.settings)}:undefined;
+    if(hadAccount&&keptSettings) {delete keptSettings.articleExcludedUrls;delete keptSettings.excludedDomains;}
+    const keep={...(keptSettings?{settings:keptSettings}:{}),...(s.data.llm!==undefined?{llm:s.data.llm}:{})};
+    Object.assign(s,freshState(keep));trackChanges(s,{},s.data,true);projectRecords(s);
   });
   notifyDataReset();
   await clearLegacy?.();

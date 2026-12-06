@@ -100,5 +100,7 @@ export function sanitizeArticle(html: string, base: string, doc: Document = docu
     // 没有地址的图片是个空框，去掉
     if (tag === "img" && !el.hasAttribute("src")) el.remove();
   }
-  return tpl.innerHTML;
+  return tpl.innerHTML.replace(/<[a-z0-9]+\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, tag =>
+    tag.replace(/="([^"]*)"/g, (_, val: string) => `="${val.replace(/</g, "&lt;").replace(/>/g, "&gt;")}"`),
+  );
 }

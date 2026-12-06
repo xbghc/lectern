@@ -22,6 +22,7 @@ import { decodeWith, hasBom, pickCharset } from "../lib/charset.ts";
 import { recordFetch } from "../background/appLog.ts";
 import { READER_PREFIX, serialize } from "../background/store.ts";
 import { assertDataIdentity, dataIdentity, localStorage } from "../sync/storage.ts";
+import { onSyncUpdated } from "../lib/syncUpdated.ts";
 import { loadArchivedArticle, hydrateArchiveImages } from "../archive/reader.ts";
 import type { ArchiveManifest } from "../archive/types.ts";
 import { getBook, hydrateBookImages } from "../books/local.ts";
@@ -138,15 +139,24 @@ async function fetchAndExtract(url: string, identity: string): Promise<CachedArt
   }
 }
 
-function showStatus(text: string, retry?: () => void): void {
+function showStatus(text: string, retry?: () => void, allowBack = false): void {
   const box = $("article");
   box.textContent = "";
   const p = el("p", "status", text);
   box.append(p);
-  if (retry) {
-    const btn = el("button", "mini", "Retry");
-    btn.addEventListener("click", retry);
-    p.append(el("br"), btn);
+  if (retry || allowBack) {
+    const actions = el("div", "status-actions");
+    const backBtn = el("button", "mini", "Back to library");
+    backBtn.type = "button";
+    backBtn.addEventListener("click", () => void leave());
+    actions.append(backBtn);
+    if (retry) {
+      const btn = el("button", "mini status-retry", "Retry");
+      btn.type = "button";
+      btn.addEventListener("click", retry);
+      actions.append(btn);
+    }
+    box.append(actions);
   }
 }
 
@@ -244,6 +254,11 @@ async function loadWords(articleId: string): Promise<Snippet[]> {
 
 function renderWords(list: Snippet[]): void {
   const box = $("sheet-list");
+  const countEl = document.getElementById("sheet-count");
+  if (countEl) {
+    countEl.textContent = list.length > 0 ? `${list.length} ${list.length === 1 ? "record" : "records"}` : "";
+    countEl.hidden = list.length === 0;
+  }
   box.textContent = "";
   if (list.length === 0) {
     box.append(el("div", "empty", "No translations for this article yet. Tap a word to explain it, or double-tap to explain the sentence."));
@@ -251,21 +266,26 @@ function renderWords(list: Snippet[]): void {
   }
   for (const s of list) {
     const item = el("div", "item");
-    item.append(el("div", "t", s.text));
-    const meta = el("div", "m");
-    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) item.append(meta);
+    const head = el("div", "item-head");
+    head.append(el("span", "t", s.text));
+    const meta = el("span", "m");
+    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) head.append(meta);
+    item.append(head);
     item.append(el("div", "tr", s.translation));
+    if (s.context && s.context !== s.text) {
+      item.append(el("blockquote", "ctx", s.context));
+    }
     if (s.contextNote) item.append(el("div", "n", s.contextNote));
     if (s.usage) item.append(el("div", "u", s.usage));
     if (s.vocab.length > 0) {
       const vocab = el("div", "vocab");
       for (const v of s.vocab) {
         const one = el("div", "v");
-        const head = el("div");
-        head.append(el("span", "vw", v.word));
+        const vHead = el("div");
+        vHead.append(el("span", "vw", v.word));
         const m = el("span", "vm");
-        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) head.append(m);
-        one.append(head, el("div", "vd", v.meaning));
+        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) vHead.append(m);
+        one.append(vHead, el("div", "vd", v.meaning));
         if (v.note) one.append(el("div", "vn", v.note));
         vocab.append(one);
       }
@@ -337,7 +357,7 @@ async function main(): Promise<void> {
     sheet.hidden = !open;
     backdrop.hidden = !open;
     full?.hide();
-    $(open ? "sheet-close" : "reader-toggle").focus({ preventScroll: true });
+    $(open ? "sheet" : "reader-toggle").focus({ preventScroll: true });
   };
   backdrop.addEventListener("click", () => setSheet(false));
 
@@ -361,7 +381,7 @@ async function main(): Promise<void> {
   const chapter = parseChapterId(url);
   if (!/^https?:\/\//i.test(url) && !chapter) {
     $("rtitle").textContent = "No article";
-    showStatus("Invalid URL. Paste a page URL on the home screen, or share a page from your browser to Lectern.");
+    showStatus("Invalid URL. Paste a page URL on the home screen, or share a page from your browser to Lectern.", undefined, true);
     return;
   }
   $("rmeta").textContent = hostnameOf(url);
@@ -381,7 +401,7 @@ async function main(): Promise<void> {
     book = await getBook(chapter.bookId);
     if (!cached?.book || !book) {
       $("rtitle").textContent = "This chapter is not on your device";
-      showStatus("The book was not fully imported or has been deleted. Import the EPUB again from your bookshelf to continue.");
+      showStatus("The book was not fully imported or has been deleted. Import the EPUB again from your bookshelf to continue.", undefined, true);
       return;
     }
     sourceLabel = `${book.title} · Chapter ${chapter.index + 1}/${book.chapters.length}`;
@@ -465,21 +485,32 @@ async function main(): Promise<void> {
   box.append(heading);
   const body = el("div", "body");
   body.innerHTML = sanitizeArticle(cached.html, pageUrl, document, !!cached.archiveManifest || !!cached.book);
+  let pageDisposed = false;
+  window.addEventListener("pagehide", () => { pageDisposed = true; }, { once: true });
+  const attachRelease = (release: () => void): void => {
+    if (pageDisposed) {
+      release();
+      return;
+    }
+    window.addEventListener("pagehide", release, { once: true });
+  };
   if (cached.book) {
     const resources = await hydrateBookImages(body, cached.book.resources);
-    window.addEventListener("pagehide", resources.release, { once: true });
+    attachRelease(resources.release);
   }
   if (cached.archiveManifest) {
     const status = el("span", "reader-source-status", "Saved article · Preparing images…");
     byline.append(status);
-    const hydration = hydrateArchiveImages(body, cached.archiveManifest, identity);
-    box.append(body);
-    const resources = await hydration;
-    window.addEventListener("pagehide", resources.release, { once: true });
-    status.textContent = resources.missing > 0
-      ? `Saved article · ${resources.missing} resources have not been saved or downloaded`
-      : "Saved article · Available offline";
-    if (archiveError) status.textContent += " · Showing the previously downloaded version";
+    void hydrateArchiveImages(body, cached.archiveManifest, identity).then((resources) => {
+      attachRelease(resources.release);
+      if (pageDisposed) return;
+      status.textContent = resources.missing > 0
+        ? `Saved article · ${resources.missing} resources have not been saved or downloaded`
+        : "Saved article · Available offline";
+      if (archiveError) status.textContent += " · Showing the previously downloaded version";
+    }).catch(() => {
+      if (!pageDisposed) status.textContent = "Saved article · Some images could not be loaded";
+    });
   }
   box.append(body);
 
@@ -527,6 +558,7 @@ async function main(): Promise<void> {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes["snippets"]) void refreshCount();
   });
+  onSyncUpdated(() => { void refreshCount(); });
   $("words").addEventListener("click", async () => {
     toolsSheet.close();
     try { renderWords(await refreshCount()); }
@@ -541,6 +573,7 @@ async function main(): Promise<void> {
   // 书的正文来自本机的文件，没有"重抓"这回事
   $("refetch").hidden = !!chapter;
   $("refetch").addEventListener("click", () => {
+    toolsSheet.close();
     void (async () => {
       page?.stop();
       await shim.flush();
@@ -550,5 +583,5 @@ async function main(): Promise<void> {
 }
 
 void main().catch((err: unknown) => {
-  showStatus(`Reader error: ${err instanceof Error ? err.message : String(err)}`);
+  showStatus(`Reader error: ${err instanceof Error ? err.message : String(err)}`, undefined, true);
 });

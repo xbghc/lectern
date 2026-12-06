@@ -21,6 +21,7 @@ import {
 } from "./articleReview.ts";
 import {
   deleteArticles,
+  commitParagraphProgress,
   commitSession,
   ensureSpeedSummary,
   getArticles,
@@ -217,7 +218,13 @@ export const readingHandlers = {
         }, identity);
       }
     };
-    if (m.discard) { await close(); return { ok: true, discarded: true }; }
+    if (m.discard) {
+      if (m.paragraphs.length > 0 || m.reachedBottom) {
+        await commitParagraphProgress(m.articleId, m.paragraphs, m.reachedBottom, m.endTs, identity);
+      }
+      await close();
+      return { ok: true, discarded: true };
+    }
     const known = (await getArticles())[m.articleId];
     const session: Session = {
       id: o?.id ?? crypto.randomUUID(),

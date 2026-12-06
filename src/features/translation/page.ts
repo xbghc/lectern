@@ -131,7 +131,7 @@ function startTranslation(ctx: PageContext, opts: TranslationOptions, wantedInit
     setEnabled: (enabled) => {
       if (stopped) return;
       paused = !enabled;
-      if (enabled) wanted = true;
+      if (enabled && !auto()) wanted = true;
       sync();
       ctx.changed();
     },

@@ -48,8 +48,12 @@ export function startFullscreen(options: FullscreenOptions): FullscreenReading {
     toggle.setAttribute("aria-expanded", String(shown));
     toggle.textContent = shown ? "Hide reading tools" : "Show reading tools";
     if (panel) {
-      if (shown && !panel.open) panel.showModal();
-      else if (!shown && panel.open) panel.close();
+      if (shown && !panel.open) {
+        for (const openDialog of doc.querySelectorAll<HTMLDialogElement>("dialog[open]")) {
+          if (openDialog !== panel) openDialog.close();
+        }
+        panel.showModal();
+      } else if (!shown && panel.open) panel.close();
     }
     if (restoreFocus) toggle.focus({ preventScroll: true });
   };

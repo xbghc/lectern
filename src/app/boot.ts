@@ -71,8 +71,18 @@ export const shim: ChromeShim = installChromeShim({
 
 installNative();
 setUiPlatform("app");
+const KEPT_LOCAL_KEYS = new Set([
+  "settings",
+  "speed",
+  "reader:font-size",
+  "reader:theme",
+  "reader:font-english",
+  "reader:font-chinese",
+  "reader:font-family",
+  "reader:gestures-shown",
+]);
 installStorage(indexedDriver(() => chrome.storage.local.get(null)), data => chrome.storage.local.set(data), async()=>{
-  const data=await chrome.storage.local.get(null);await chrome.storage.local.remove(Object.keys(data).filter(k=>k!=="settings"&&k!=="speed"));
+  const data=await chrome.storage.local.get(null);await chrome.storage.local.remove(Object.keys(data).filter(k=>!KEPT_LOCAL_KEYS.has(k)));
 });
 // 关屏那一刻写下的最后一段不攒两秒，马上传（见 sync/engine.ts 的 mutationDelay）
 onHostVisibility(setHostVisible);

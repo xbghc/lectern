@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LlmError, callMessages, callMessagesStream } from "../src/lib/llm.ts";
+import { DISABLED_THINKING_EFFORT_TITLE, UNSUPPORTED_EFFORT_TITLE, UNSUPPORTED_THINKING_TITLE, modelThinkingCapability, thinkingControlState } from "../src/lib/llmThinking.ts";
 import { endpoint, requestBody, requestHeaders } from "../src/lib/llmWire.ts";
 import type { LlmConfig } from "../src/types.ts";
 import { DEFAULT_LLM, LEGACY_MINIMAX } from "../src/types.ts";
@@ -77,6 +78,71 @@ test("请求体：OpenAI 协议把 system 放进 messages；输出上限的参�
   assert.deepEqual(requestBody(MINIMAX, "S", "U", true), {
     model: "MiniMax-M3-highspeed", max_tokens: 4096, system: "S", messages: [{ role: "user", content: "U" }], stream: true,
   });
+});
+
+test("模型思考能力判定：区分非推理模型、仅支持开关/固定思考的模型、以及可调强度的模型", () => {
+  for (const model of ["gpt-4o", "gpt-4.1-mini", "openai/gpt-4.1-mini", "claude-3-5-sonnet-20241022", "deepseek-v3-0324", "qwen3-coder-plus", "qwen3-30b-a3b-instruct-2507", "glm-4-flash", "kimi-k2-0905", "gemini-2.0-flash", "meta-llama/Llama-3.3-70B-Instruct", "grok-4-1-fast-non-reasoning"]) {
+    assert.deepEqual(modelThinkingCapability(model), { supportsThinking: false, supportsEffort: false }, model);
+    const ui = thinkingControlState(model, "default");
+    assert.equal(ui.thinkingDisabled, true, model);
+    assert.equal(ui.thinkingTitle, UNSUPPORTED_THINKING_TITLE, model);
+    assert.equal(ui.effortDisabled, true, model);
+    assert.equal(ui.effortTitle, UNSUPPORTED_EFFORT_TITLE, model);
+  }
+  for (const model of ["deepseek-chat", "deepseek-r1", "deepseek-ai/DeepSeek-V3.2-TEE:free", "MiniMax-M3", "MiniMax-M3-highspeed", "MiniMax-M2.7", "glm-4.7", "glm-5", "glm-5.1", "kimi-k2.5", "kimi-k2-thinking", "qwen3-max", "qwen3.6-plus", "qwq-32b", "o1-mini"]) {
+    assert.deepEqual(modelThinkingCapability(model), { supportsThinking: true, supportsEffort: false }, model);
+    const ui = thinkingControlState(model, "enabled");
+    assert.equal(ui.thinkingDisabled, false, model);
+    assert.equal(ui.effortDisabled, true, model);
+    assert.equal(ui.effortTitle, UNSUPPORTED_EFFORT_TITLE, model);
+  }
+  for (const model of ["gpt-5.6", "gpt-6.1-sol", "o3-mini", "claude-sonnet-4-5", "claude-sonnet-4-6", "claude-sonnet-5-5", "deepseek-v4-pro", "deepseek-flash", "MiniMax-M3.1-Flash-Preview", "MiniMax-M4", "glm-5.2", "glm-5.3", "kimi-k3", "qwen3.8-max", "gemini-3.8-flash", "custom-reasoning-model"]) {
+    assert.deepEqual(modelThinkingCapability(model), { supportsThinking: true, supportsEffort: true }, model);
+    assert.equal(thinkingControlState(model, "enabled").effortDisabled, false, model);
+    const off = thinkingControlState(model, "disabled");
+    assert.equal(off.effortDisabled, true, model);
+    assert.equal(off.effortTitle, DISABLED_THINKING_EFFORT_TITLE, model);
+  }
+});
+
+test("请求体思考参数：按服务商与协议下发开关与强度，不支持时自动省略", () => {
+  // OpenAI 官方与通用兼容：reasoning_effort
+  assert.equal(requestBody({ ...OPENAI, model: "gpt-5.6", thinking: "disabled" }, "S", "U", false).reasoning_effort, "none");
+  assert.equal(requestBody({ ...OPENAI, model: "gpt-5.6", thinking: "enabled", thinkingEffort: "default" }, "S", "U", false).reasoning_effort, "medium");
+  assert.equal(requestBody({ ...OPENAI, model: "gpt-5.6", thinking: "enabled", thinkingEffort: "max" }, "S", "U", false).reasoning_effort, "xhigh");
+  assert.equal("reasoning_effort" in requestBody({ ...OPENAI, model: "gpt-4.1-mini", thinking: "enabled", thinkingEffort: "high" }, "S", "U", false), false);
+
+  // Anthropic 新模型与 MiniMax：adaptive thinking + output_config.effort；老 Claude 4.5 / 3.7 走 budget_tokens 并抬高 max_tokens
+  const claudeModern = requestBody({ ...ANTHROPIC, model: "claude-sonnet-5-5", thinking: "enabled", thinkingEffort: "high" }, "S", "U", false);
+  assert.deepEqual(claudeModern.thinking, { type: "adaptive" });
+  assert.deepEqual(claudeModern.output_config, { effort: "high" });
+  assert.deepEqual(requestBody({ ...ANTHROPIC, model: "claude-sonnet-5-5", thinking: "disabled", thinkingEffort: "high" }, "S", "U", false).thinking, { type: "disabled" });
+  const claudeLegacy = requestBody({ ...ANTHROPIC, model: "claude-sonnet-4-5", maxTokens: 4096, thinking: "enabled", thinkingEffort: "high" }, "S", "U", false);
+  assert.deepEqual(claudeLegacy.thinking, { type: "enabled", budget_tokens: 4096 });
+  assert.equal(claudeLegacy.max_tokens, 5120);
+  const minimaxM3 = requestBody({ ...MINIMAX, thinking: "enabled", thinkingEffort: "high" }, "S", "U", false);
+  assert.deepEqual(minimaxM3.thinking, { type: "adaptive" });
+  assert.equal("output_config" in minimaxM3, false);
+
+  // OpenRouter、DashScope、DeepSeek、智谱、Moonshot 各自的参数形状
+  assert.deepEqual(requestBody({ ...OPENAI, baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-5.5", thinking: "enabled", thinkingEffort: "high" }, "S", "U", false).reasoning, { enabled: true, effort: "high" });
+  assert.deepEqual(requestBody({ ...OPENAI, baseUrl: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-5.5", thinking: "disabled" }, "S", "U", false).reasoning, { enabled: false });
+  const qwen = requestBody({ ...OPENAI, baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max", thinking: "enabled", thinkingEffort: "minimal" }, "S", "U", false);
+  assert.equal(qwen.enable_thinking, true);
+  assert.equal(qwen.reasoning_effort, "low");
+  assert.equal(requestBody({ ...OPENAI, baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.6-plus", thinking: "disabled" }, "S", "U", false).enable_thinking, false);
+  const dsChat = requestBody({ ...COMPAT, model: "deepseek-chat", thinking: "disabled", thinkingEffort: "high" }, "S", "U", false);
+  assert.deepEqual(dsChat.thinking, { type: "disabled" });
+  assert.equal("reasoning_effort" in dsChat, false);
+  const dsV4 = requestBody({ ...COMPAT, model: "deepseek-v4-pro", thinking: "enabled", thinkingEffort: "high" }, "S", "U", false);
+  assert.deepEqual(dsV4.thinking, { type: "enabled" });
+  assert.equal(dsV4.reasoning_effort, "high");
+  const glm = requestBody({ ...OPENAI, baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-5.3", thinking: "enabled", thinkingEffort: "medium" }, "S", "U", false);
+  assert.deepEqual(glm.thinking, { type: "enabled" });
+  assert.equal(glm.reasoning_effort, "high");
+  const kimi = requestBody({ ...OPENAI, baseUrl: "https://api.moonshot.cn/v1", model: "kimi-k3", thinking: "enabled", thinkingEffort: "low" }, "S", "U", false);
+  assert.equal(kimi.reasoning_effort, "low");
+  assert.equal("thinking" in kimi, false, "Moonshot 接口不允许同时带 thinking 与 reasoning_effort");
 });
 
 test("OpenAI 非流式：发到 /chat/completions，读回文字、用量和结束原因", async () => {

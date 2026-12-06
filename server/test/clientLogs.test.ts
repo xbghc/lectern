@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateLogs } from '../src/clientLogs.ts';
+import { Database } from '../src/database.ts';
 
 const NOW = Date.parse('2026-09-25T12:00:00Z');
 const upload = (entries: unknown, extra: Record<string, unknown> = {}) => ({ deviceId: 'laptop', platform: 'extension', version: '0.3.15', entries, ...extra });
@@ -38,4 +39,24 @@ test('malformed uploads are refused', () => {
   refused(upload([{ kind: 'failure', entry: [] }]), /JSON object/);
   refused(upload([{ kind: 'failure', entry: { ts: 'yesterday' } }]), /timestamp/);
   refused(upload(Array.from({ length: 501 }, () => failure())), /At most 500/);
+});
+
+test('Database.recordLogs deduplicates duplicate (kind, key) entries within one batch keeping the latest rewrite', async () => {
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const fakeDb = Object.create(Database.prototype) as Database & { pool: { query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }> } };
+  fakeDb.pool = {
+    query: async (sql: string, params: unknown[]) => {
+      queries.push({ sql, params });
+      return { rows: [] };
+    },
+  };
+  const trace = { kind: 'translation', entry: { id: 'abc', ts: NOW - 1000, status: 'error' } };
+  const rewritten = { kind: 'translation', entry: { id: 'abc', ts: NOW - 500, status: 'success' } };
+  const batch = validateLogs(upload([failure(), failure(), trace, rewritten]), NOW);
+  const accepted = await fakeDb.recordLogs('user-1', batch);
+  assert.equal(accepted, 2);
+  const insert = queries.find(q => q.sql.includes('INSERT INTO client_logs'))!;
+  assert.ok(insert.sql.includes('DISTINCT ON (row.kind,row.key)'));
+  assert.deepEqual(insert.params[4], ['failure', 'translation']);
+  assert.equal(JSON.parse((insert.params[7] as string[])[1]!).status, 'success');
 });

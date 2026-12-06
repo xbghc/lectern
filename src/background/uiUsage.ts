@@ -1,4 +1,4 @@
-import { localStorage } from "../sync/storage.ts";
+import { dataIdentity, hasSyncStorage, localStorage, syncDriver } from "../sync/storage.ts";
 import { bumpUiUsage, isUiEvent, normalizeUiUsage, settleUiUpload, type UiUsageLog } from "../lib/uiUsage.ts";
 import { updateLocalOnly } from "./store.ts";
 
@@ -41,8 +41,8 @@ export async function getUiUsage(): Promise<UiUsageLog> {
  * 读改写。走本机专用的直写（store.ts 的 `updateLocalOnly`），不走 localStorage().set：那条路每写一次都会排一轮同步，
  * 而这个键不进同步——点几下按钮不该换来几轮空转的请求。上传搭平时每分钟那一轮的车，不用谁来催。
  */
-async function mutate(change: (log: UiUsageLog) => UiUsageLog): Promise<void> {
-  await updateLocalOnly([KEY_UI_USAGE], (v) => ({ [KEY_UI_USAGE]: change(normalizeUiUsage(v[KEY_UI_USAGE])) }));
+async function mutate(change: (log: UiUsageLog) => UiUsageLog, expectedIdentity?: string): Promise<void> {
+  await updateLocalOnly([KEY_UI_USAGE], (v) => ({ [KEY_UI_USAGE]: change(normalizeUiUsage(v[KEY_UI_USAGE])) }), expectedIdentity);
 }
 
 /** 落盘失败吞掉：埋点是附属品，不能反过来让页面上的按钮报错。 */
@@ -67,18 +67,28 @@ export interface UiUsageUpload { deviceId: string; platform: UiPlatform; days: U
  */
 export async function uploadUiUsage(post: (body: UiUsageUpload) => Promise<unknown>, deviceId: string, now = Date.now()): Promise<void> {
   try {
+    const identity = hasSyncStorage() ? deviceId : await dataIdentity();
+    const syncActive = async (): Promise<boolean> => {
+      if (!hasSyncStorage()) return true;
+      const live = await syncDriver().read();
+      return live.deviceId === deviceId && live.config.enabled && Boolean(live.config.token);
+    };
+    if (!(await syncActive())) return;
     const log = await getUiUsage();
     if (log.pending.length === 0 || now < log.nextUploadAt) return;
     const days = Object.fromEntries(log.pending.map((day) => [day, log.days[day]!]));
+    if (!(await syncActive())) return;
     let wait = UPLOAD_EVERY_MS;
     let sent: UiUsageLog["days"] = days;
     try {
       await post({ deviceId, platform, days });
     } catch (err) {
+      if (!(await syncActive())) return;
       wait = (err as { status?: number }).status === 404 ? UPLOAD_UNSUPPORTED_MS : UPLOAD_RETRY_MS;
       sent = {};
     }
-    await mutate((current) => settleUiUpload(current, sent, now + wait));
+    if (!(await syncActive())) return;
+    await mutate((current) => settleUiUpload(current, sent, now + wait), identity);
   } catch {
     /* 见上 */
   }

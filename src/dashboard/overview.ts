@@ -41,6 +41,7 @@ export async function renderReadingHome(articles: Article[], speed: SpeedSummary
     return;
   }
   const next = articles.filter(a => !a.finished && !parseChapterId(a.id)).sort((a,b) => b.lastSeenTs - a.lastSeenTs)[0];
+  document.body.dataset.resumeArticle = next?.id ?? '';
   const continueBox = $('continue-reading');
   if (next) {
     const left = estimateArticle(next, speed);
@@ -48,12 +49,12 @@ export async function renderReadingHome(articles: Article[], speed: SpeedSummary
     const link = el('a', { class: 'primary', href: next.url, target: '_blank', rel: 'noreferrer', 'data-track': 'articles.open' }, ["Continue reading", icon('arrow')]);
     // Uses the same reader routing as article titles in the Android host.
     const content = el('div', { class: 'continue-body' }, [
+      el('span', { class: 'continue-label' }, ["Continue reading"]),
       el('h2', {}, [next.title || hostnameOf(next.url)]), el('p', {}, [hostnameOf(next.url)]),
       el('div', { class: 'continue-bottom' }, [link, el('div', { class: 'continue-progress' }, [
         el('div', { class: 'progress' }, [el('i', { style: `width:${ratio}%` })]),
         el('span', {}, [`${ratio}%${left && left.words > 0 ? ` · ${formatEstimate(left.ms)} left` : ''}`])])])]);
-    const book = el('div', { class: 'book-art', 'aria-hidden': 'true' }, [el('div', { class: 'book-jacket' }, [icon('book'), el('span', {}, ['Lectern']), el('i')])]);
-    continueBox.replaceChildren(el('div', { class: 'continue-card' }, [content, book]));
+    continueBox.replaceChildren(el('div', { class: 'continue-card' }, [content]));
   } else continueBox.replaceChildren();
   try {
     const [data, words, review, articleReview] = await Promise.all([
@@ -73,9 +74,9 @@ export async function renderReadingHome(articles: Article[], speed: SpeedSummary
     const due = review.dueNow + articleReview.stats.dueNow;
     const prompt = el('section', { class: 'review-prompt' }, [
       el('div', { class: 'section-heading' }, [el('h2', {}, ["Review"]), icon('review')]),
-      el('div', { class: 'due-figure' }, [el('strong', { id: 'home-due-count' }, [String(due)]), el('span', {}, [" due for review"]), el('div', { class: 'flash-art', 'aria-hidden': 'true' }, [el('i'), el('i', {}, ['Aa'])])]),
+      el('div', { class: 'due-figure' }, [el('strong', { id: 'home-due-count' }, [String(due)]), el('span', {}, [" due for review"])]),
       ...(!due ? [el('p', {}, ["All caught up"])] : []),
-      action(due ? "Start review" : "View review", () => navigate('review', !review.dueNow && articleReview.stats.dueNow ? 'articles' : 'words'), 'primary', 'nav.review'),
+      action(due ? "Start review" : "View review", () => navigate('review', !review.dueNow && articleReview.stats.dueNow ? 'articles' : 'words'), due ? 'primary' : 'secondary', 'nav.review'),
     ]);
     const statistics = iconButton('chart', 'Reading statistics');
     statistics.dataset.track = 'nav.stats'; statistics.addEventListener('click', () => navigate('stats'));
@@ -102,15 +103,18 @@ export async function renderStatistics(root: HTMLElement): Promise<void> {
     metric("Longest session today", formatDuration(activity.longestMs), "Focused time in one session", 'clock'),
     metric("Reading speed", `${Math.round(wordsPerMinute(overview.wordsRead, overview.readingMs))} words/min`, "Time spent reading new content only", 'book')]);
   const trend = el('section', { class: 'stats-trend' }, [el('h2', {}, ["Reading over the last 7 days"]), weekChart(activity), sessionTimeline(activity)]);
-  const detail = el('details', { class: 'stats-detail' }, [el('summary', {}, ["Episodes and sessions"])]);
+  const detail = el('details', { class: 'stats-detail' }, [el('summary', {}, [el('span', {}, ["Episodes and sessions"]), icon('chevron')])]);
   const dl = el('dl', { class: 'kv' });
   for (const [label, value] of [["Focus episodes", `${quantity(overview.episodeCount, "episode")}`], ["Median episode", formatDuration(overview.episodeMedianMs)], ["Longest episode", formatDuration(overview.longestEpisodeMs)], ["Focus sessions", `${quantity(overview.sessionCount, "session")}`], ["Median session", formatDuration(overview.medianMs)], ["Session P90", formatDuration(overview.p90Ms)], ["Episode P90", formatDuration(overview.episodeP90Ms)], ["Switching frequency", `${Math.round(overview.switchesPerHour)} switches/hour`]]) dl.append(el('dt', {}, [label!]), el('dd', {}, [value!]));
-  detail.append(el('p', { class: 'muted small' }, [`Sessions on the same article separated by at most ${formatDuration(overview.episodeGapMs)} form one episode. The figures below cover the last 168 hours.`]), dl);
+  detail.append(el('div', { class: 'stats-detail-body' }, [
+    el('p', { class: 'muted small' }, [`Sessions on the same article separated by at most ${formatDuration(overview.episodeGapMs)} form one episode. The figures below cover the last 168 hours.`]),
+    dl,
+  ]));
   const history = el('section', { class: 'stats-history' }, [el('h2', {}, ["Reading history"])]);
   const records = list.articles.filter(a => a.sessionCount > 0);
   for (const article of records) {
     const row = el('details', { class: 'stats-article' });
-    row.append(el('summary', { 'data-track': 'stats.history' }, [el('span', {}, [article.title || hostnameOf(article.url)]), el('small', {}, [`${formatDuration(article.totalMs)} · ${quantity(article.sessionCount, "session")}`])]));
+    row.append(el('summary', { 'data-track': 'stats.history' }, [el('span', { class: 'stats-article-title' }, [article.title || hostnameOf(article.url)]), el('small', {}, [`${formatDuration(article.totalMs)} · ${quantity(article.sessionCount, "session")}`]), icon('chevron')]));
     row.addEventListener('toggle', () => {
       if (!row.open || row.childElementCount > 1) return;
       const body = el('div', { class: 'session-list' }, ["Loading…"]); row.append(body);

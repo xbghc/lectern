@@ -439,7 +439,9 @@ const geom = (): { top: number; bottom: number } => {
   const s = boxEl().style;
   const height = Math.min(content, parseFloat(s.maxHeight));
   if (s.top !== "auto") return { top: parseFloat(s.top), bottom: parseFloat(s.top) + height };
-  const bottom = document.documentElement.clientHeight - parseFloat(s.bottom);
+  const bottom = boxEl().classList.contains("dock")
+    ? document.documentElement.clientHeight - parseFloat(s.bottom)
+    : -parseFloat(s.bottom);
   return { top: bottom - height, bottom };
 };
 const layout = (vh: number, h: number): void => {
@@ -455,7 +457,13 @@ const layout = (vh: number, h: number): void => {
   Object.defineProperty(proto, "scrollHeight", { get: () => content, configurable: true });
   Object.defineProperty(proto, "offsetHeight", { get: capped, configurable: true });
   Object.defineProperty(proto, "clientHeight", { get: capped, configurable: true });
-  Object.defineProperty(proto, "offsetWidth", { get: () => 300, configurable: true });
+  Object.defineProperty(proto, "offsetWidth", {
+    get: function (this: HTMLElement): number {
+      const max = parseFloat(this.style.maxWidth);
+      return Number.isNaN(max) ? 300 : Math.min(300, max);
+    },
+    configurable: true,
+  });
   Object.defineProperty(proto, "getBoundingClientRect", {
     value: function (this: HTMLElement): DOMRect {
       if (this.id === "lectern-popover") {
@@ -750,17 +758,47 @@ const scrolledTo = (x: number, y: number): (() => void) => {
   return () => void Reflect.deleteProperty(document, "defaultView");
 };
 
-test("定位时宿主冻结成这一刻的视口，浮层照旧按视口坐标摆在里面", () => {
+test("定位时宿主钉在视口原点且保持 0×0，避免取整后的宽高把页面撑出横向滚动条", () => {
   layout(800, 120);
   const restore = scrolledTo(40, 1200);
   try {
     pop.showStreaming(rectAt(400), "leaks", "word");
     const s = hostOf().style;
-    assert.deepEqual([s.left, s.top, s.width, s.height], ["40px", "1200px", "1000px", "800px"]);
+    assert.deepEqual([s.left, s.top, s.width, s.height], ["40px", "1200px", "0px", "0px"]);
     assert.deepEqual(geom(), { top: 122, bottom: 242 }, "框的算法不变");
     assert.equal(boxEl().classList.contains("dock"), false);
   } finally {
     restore();
+    unlayout();
+  }
+});
+
+test("窄视口或存在纵向滚动条时按 clientWidth 收窄浮层并收进右边界，不溢出视口", () => {
+  layout(800, 120);
+  Object.defineProperty(document.documentElement, "clientWidth", { value: 280, configurable: true });
+  try {
+    pop.showStreaming({ ...RECT, left: 220, right: 260, x: 220 } as DOMRect, "leaks", "word");
+    const s = boxEl().style;
+    assert.equal(s.maxWidth, "264px");
+    assert.equal(s.left, "8px");
+    assert.ok(parseFloat(s.left) + boxEl().offsetWidth <= 280 - 8);
+  } finally {
+    unlayout();
+  }
+});
+
+test("浮层打开期间视口变窄（如打开侧栏）：跟随检查同步收紧右边距，不撑出横向滚动条", () => {
+  layout(800, 120);
+  try {
+    const startRect = { ...RECT, left: 680, right: 720, x: 680 } as DOMRect;
+    pop.showStreaming(startRect, "leaks", "word");
+    assert.equal(boxEl().style.left, "680px");
+    Object.defineProperty(document.documentElement, "clientWidth", { value: 600, configurable: true });
+    // 窗口变窄后正文重排到了 x=450（dx=-230）；若不重算，680 - 230 + 300 = 750 > 600 会溢出右边界
+    pop.followAnchor({ ...startRect, left: 450, right: 490, x: 450 } as DOMRect);
+    const renderedRight = parseFloat(boxEl().style.left) - 230 + boxEl().offsetWidth;
+    assert.equal(renderedRight, 600 - 8);
+  } finally {
     unlayout();
   }
 });

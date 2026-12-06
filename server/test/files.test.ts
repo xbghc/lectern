@@ -55,6 +55,9 @@ test('file uploads verify hashes, bound size, isolate users, and remove incomple
 test('archive manifest validates URLs, resource metadata and immutable version identity', () => {
   const manifest = { articleId: 'article', version: 'v1', title: 'Title', url: 'https://example.org/', htmlHash: 'a'.repeat(64), resources: [], missingResources: [], createdTs: 1 };
   assert.deepEqual(validateManifest(manifest), manifest);
+  const longArticleId = 'https://example.org/' + 'a'.repeat(900);
+  assert.equal(validateManifest({ ...manifest, articleId: longArticleId, url: longArticleId }).articleId, longArticleId);
+  assert.throws(() => validateManifest({ ...manifest, articleId: 'https://example.org/' + 'a'.repeat(4096) }));
   assert.throws(() => validateManifest({ ...manifest, url: 'javascript:alert(1)' }));
   assert.throws(() => validateManifest({ ...manifest, htmlHash: '../data' }));
   assert.throws(() => validateManifest({ ...manifest, resources: [{ hash: 'a'.repeat(64), size: -1, mime: 'image/png' }] }));

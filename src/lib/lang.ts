@@ -95,5 +95,6 @@ export function judgeSelection(raw: string, limits: SelectionLimits): SelectionV
  * 会变成三张卡轮流来烦你），所以优先用 LLM 给的词元，没有就退回原文。
  */
 export function cardKeyOf(text: string, lemma: string | null): string {
-  return (lemma ?? text).toLowerCase().trim();
+  const clean = (s: string): string => s.replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 4096);
+  return (clean(lemma ?? "") || clean(text)).toLowerCase();
 }

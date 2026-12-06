@@ -1,13 +1,26 @@
 import "./sync.ts";
 import { resolveReadingSettings } from "../features/reading/settings.ts";
-import type { ExportBundle, ImportOutcome, LlmConfig, LlmLogBundle, LlmUsage, PublicLlmProviderConfig, Settings } from "../types.ts";
-import { DEFAULT_LLM, DEFAULT_SETTINGS, MAX_AUTO_WORDS } from "../types.ts";
+import type {
+  ExportBundle,
+  ImportOutcome,
+  LlmConfig,
+  LlmConfigPatch,
+  LlmLogBundle,
+  LlmThinkingEffort,
+  LlmThinkingMode,
+  LlmUsage,
+  PublicLlmProviderConfig,
+  PublicLlmQaConfig,
+  Settings,
+} from "../types.ts";
+import { DEFAULT_LLM, DEFAULT_QA_LLM, DEFAULT_SETTINGS, MAX_AUTO_WORDS } from "../types.ts";
 import { saveTextFile } from "../lib/download.ts";
 import { SOURCE_LABEL, appLogLine, formatTokPerSec, providerSpeedLine, summarizeProviderSpeed, timingLine } from "../lib/llmStats.ts";
 import { summarizeUiUsage } from "../lib/uiUsage.ts";
-import { followStoredList } from "../lib/ruleChat.ts";
+import { followStoredList, normalizeUrlRule } from "../lib/ruleChat.ts";
 import { ruleChatBox } from "../popup/ruleChat.ts";
 import { setupProviderPicker } from "./providerPicker.ts";
+import { normalizeThinkingEffort, normalizeThinkingMode, thinkingControlState } from "../lib/llmThinking.ts";
 import { normalizeLlmBaseUrl, sameLlmOrigin } from "../lib/llmUrl.ts";
 import { AdvancedPreferencesEditor } from "./advancedEditor.ts";
 
@@ -36,10 +49,22 @@ const fields = {
 const llmFields = {
   apiKey: $<HTMLInputElement>("apiKey"),
   model: $<HTMLInputElement>("model"),
+  thinking: $<HTMLSelectElement>("thinking"),
+  thinkingEffort: $<HTMLSelectElement>("thinkingEffort"),
   baseUrl: $<HTMLInputElement>("baseUrl"),
   protocol: $<HTMLSelectElement>("protocol"),
   maxTokens: $<HTMLInputElement>("maxTokens"),
   timeout: $<HTMLInputElement>("timeout"),
+};
+const qaEnabledBox = $<HTMLInputElement>("qaEnabled");
+const qaPanel = $("qa-panel");
+const qaFields = {
+  apiKey: $<HTMLInputElement>("qa-apiKey"),
+  model: $<HTMLInputElement>("qa-model"),
+  thinking: $<HTMLSelectElement>("qa-thinking"),
+  thinkingEffort: $<HTMLSelectElement>("qa-thinkingEffort"),
+  baseUrl: $<HTMLInputElement>("qa-baseUrl"),
+  protocol: $<HTMLSelectElement>("qa-protocol"),
 };
 const status = $("status");
 const dataStatus = $("data-status");
@@ -49,7 +74,7 @@ let advancedEditor: AdvancedPreferencesEditor | null = null;
 export function enableAdvancedPreferences(): HTMLFieldSetElement {
   advancedEditor ??= new AdvancedPreferencesEditor(renderStatus);
   if (baseline) advancedEditor.setSettings(baseline);
-  if (savedLlm) advancedEditor.setModel(savedLlm);
+  if (savedLlm) advancedEditor.setModel(savedLlm as LlmConfig);
   renderStatus();
   return advancedEditor.section;
 }
@@ -121,7 +146,12 @@ const saveBar = $("savebar");
 const revertBtn = $<HTMLButtonElement>("revert");
 let baseline: Settings | null = null;
 let llmBaseline: Record<string, string> | null = null;
-let savedLlm: (LlmConfig & { apiKeySet?: boolean; providers?: Record<string, PublicLlmProviderConfig> }) | null = null;
+type LoadedLlm = Omit<LlmConfig, "qa"> & {
+  apiKeySet?: boolean;
+  providers?: Record<string, PublicLlmProviderConfig>;
+  qa?: Partial<Omit<PublicLlmQaConfig, "apiKey">> & { apiKey?: string };
+};
+let savedLlm: LoadedLlm | null = null;
 let saving = false;
 let testing = false;
 let flashing: { msg: string; error: boolean } | null = null;
@@ -138,8 +168,24 @@ function changedCount(): number {
   return (Object.keys(now) as (keyof Settings)[]).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(base[k])).length + llmChangedCount() + (advancedEditor?.error ? 1 : 0);
 }
 
-function llmDraft(): Record<string, string> {
-  const draft = { provider: picker.provider(), ...Object.fromEntries(Object.entries(llmFields).map(([key, input]) => [key, input.value.trim()])) } as Record<string, string>;
+const QA_DRAFT_KEYS = ["qaProvider", "qaApiKey", "qaModel", "qaThinking", "qaThinkingEffort", "qaBaseUrl", "qaProtocol"] as const;
+
+function llmDraft(buildingBaseline = false): Record<string, string> {
+  const draft: Record<string, string> = {
+    provider: picker.provider(),
+    ...Object.fromEntries(Object.entries(llmFields).map(([key, input]) => [key, input.value.trim()])),
+    qaEnabled: String(qaEnabledBox.checked),
+    qaProvider: qaPicker.provider(),
+    qaApiKey: qaFields.apiKey.value.trim(),
+    qaModel: qaFields.model.value.trim(),
+    qaThinking: qaFields.thinking.value.trim(),
+    qaThinkingEffort: qaFields.thinkingEffort.value.trim(),
+    qaBaseUrl: qaFields.baseUrl.value.trim(),
+    qaProtocol: qaFields.protocol.value.trim(),
+  };
+  if (!buildingBaseline && !qaEnabledBox.checked && llmBaseline) {
+    for (const key of QA_DRAFT_KEYS) draft[key] = llmBaseline[key] ?? "";
+  }
   const advanced = advancedEditor?.model();
   if (advanced?.maxTokens !== undefined) draft.maxTokens = String(advanced.maxTokens);
   if (advanced?.timeoutMs !== undefined) draft.timeout = String(advanced.timeoutMs / 1000);
@@ -195,6 +241,17 @@ function markThresholds(error: string): void {
   }
 }
 
+function markRuleField(box: HTMLTextAreaElement, error: string): void {
+  box.setCustomValidity(error);
+  if (error) box.setAttribute("aria-invalid", "true");
+  else box.removeAttribute("aria-invalid");
+}
+
+function clearRuleErrors(): void {
+  markRuleField(fields.excluded, "");
+  markRuleField(fields.translationAllowed, "");
+}
+
 function load(s: Settings): void {
   fill(s);
   baseline = collect();
@@ -204,6 +261,7 @@ function load(s: Settings): void {
 for (const input of Object.values(fields)) {
   input.addEventListener("input", () => {
     markThresholds("");
+    clearRuleErrors();
     renderStatus();
   });
 }
@@ -231,7 +289,26 @@ async function saveChanges(): Promise<boolean> {
     flash(msg, true);
     return false;
   }
-  let model: Partial<LlmConfig> | null = null;
+  clearRuleErrors();
+  for (const [key, box, label] of [
+    ["articleExcludedUrls", fields.excluded, "Reading blocklist"],
+    ["translationAllowedUrls", fields.translationAllowed, "Translation allowlist"],
+  ] as const) {
+    const normalized: string[] = [];
+    for (const raw of next[key]) {
+      const rule = normalizeUrlRule(raw);
+      if (!rule) {
+        const msg = `Invalid rule in ${label}: "${raw}". Enter a domain (such as example.com) or a full http(s) URL without ?query or #fragment.`;
+        markRuleField(box, msg);
+        box.reportValidity();
+        flash(msg, true);
+        return false;
+      }
+      if (!normalized.includes(rule)) normalized.push(rule);
+    }
+    next[key] = normalized;
+  }
+  let model: LlmConfigPatch | null = null;
   try { if (llmChangedCount() > 0) model = collectLlm(); }
   catch (err) {
     const message = err instanceof Error ? err.message : "Check the model settings.";
@@ -293,6 +370,7 @@ $("rule-chat").append(ruleChatBox({
 revertBtn.addEventListener("click", () => {
   if (!baseline) return;
   markThresholds("");
+  clearRuleErrors();
   if (savedLlm) fillLlm(savedLlm);
   load(baseline);
   flash("Restored the last saved settings");
@@ -362,6 +440,48 @@ void chrome.runtime.sendMessage({ type: "settings:get" }).then((s: Settings) => 
 
 /* ==================== 模型服务 ==================== */
 
+let desiredThinking: LlmThinkingMode = "default";
+let desiredEffort: LlmThinkingEffort = "default";
+let qaDesiredThinking: LlmThinkingMode = "default";
+let qaDesiredEffort: LlmThinkingEffort = "default";
+
+function applyThinkingState(
+  modelValue: string,
+  thinkingSelect: HTMLSelectElement,
+  effortSelect: HTMLSelectElement,
+  thinkingWrapId: string,
+  effortWrapId: string,
+  wantedThinking: LlmThinkingMode,
+  wantedEffort: LlmThinkingEffort,
+): void {
+  const state = thinkingControlState(modelValue, wantedThinking);
+  thinkingSelect.disabled = state.thinkingDisabled;
+  thinkingSelect.value = state.thinkingDisabled ? "default" : wantedThinking;
+  thinkingSelect.title = state.thinkingTitle;
+  const thinkingWrap = document.getElementById(thinkingWrapId);
+  if (thinkingWrap) {
+    thinkingWrap.title = state.thinkingTitle;
+    thinkingWrap.classList.toggle("is-disabled", state.thinkingDisabled);
+  }
+
+  effortSelect.disabled = state.effortDisabled;
+  effortSelect.value = state.effortDisabled ? "default" : wantedEffort;
+  effortSelect.title = state.effortTitle;
+  const effortWrap = document.getElementById(effortWrapId);
+  if (effortWrap) {
+    effortWrap.title = state.effortTitle;
+    effortWrap.classList.toggle("is-disabled", state.effortDisabled);
+  }
+}
+
+function syncThinkingControls(): void {
+  applyThinkingState(llmFields.model.value, llmFields.thinking, llmFields.thinkingEffort, "thinking-wrap", "thinking-effort-wrap", desiredThinking, desiredEffort);
+}
+
+function syncQaThinkingControls(): void {
+  applyThinkingState(qaFields.model.value, qaFields.thinking, qaFields.thinkingEffort, "qa-thinking-wrap", "qa-thinking-effort-wrap", qaDesiredThinking, qaDesiredEffort);
+}
+
 const picker = setupProviderPicker({
   search: $<HTMLInputElement>("provider-search"),
   list: $<HTMLSelectElement>("provider"),
@@ -371,10 +491,38 @@ const picker = setupProviderPicker({
   models: $<HTMLDataListElement>("model-list"),
   doc: $<HTMLAnchorElement>("provider-doc"),
   apiKey: llmFields.apiKey,
+  thinking: llmFields.thinking,
+  thinkingEffort: llmFields.thinkingEffort,
+  onSelect: () => {
+    desiredThinking = normalizeThinkingMode(llmFields.thinking.value);
+    desiredEffort = normalizeThinkingEffort(llmFields.thinkingEffort.value);
+    syncThinkingControls();
+  },
 });
+
+const qaPicker = setupProviderPicker({
+  search: $<HTMLInputElement>("qa-provider-search"),
+  list: $<HTMLSelectElement>("qa-provider"),
+  protocol: qaFields.protocol,
+  baseUrl: qaFields.baseUrl,
+  model: qaFields.model,
+  models: $<HTMLDataListElement>("qa-model-list"),
+  doc: $<HTMLAnchorElement>("qa-provider-doc"),
+  apiKey: qaFields.apiKey,
+  thinking: qaFields.thinking,
+  thinkingEffort: qaFields.thinkingEffort,
+  onSelect: () => {
+    qaDesiredThinking = normalizeThinkingMode(qaFields.thinking.value);
+    qaDesiredEffort = normalizeThinkingEffort(qaFields.thinkingEffort.value);
+    syncQaThinkingControls();
+  },
+});
+
 /** 保存时的地址与密钥状态；协议、主机或有效端口变化都不能沿用原 Key。 */
 let saved = { baseUrl: "", apiKeySet: false };
+let qaSaved = { baseUrl: "", apiKeySet: false };
 let savedProviders: Record<string, PublicLlmProviderConfig> = {};
+let qaSavedProviders: Record<string, PublicLlmProviderConfig> = {};
 
 const llmStatus = $("llm-status");
 function syncApiKeyPlaceholder(): void {
@@ -382,16 +530,68 @@ function syncApiKeyPlaceholder(): void {
   const keepKey = Boolean(providerSaved?.apiKeySet && sameLlmOrigin(llmFields.baseUrl.value, providerSaved.baseUrl));
   llmFields.apiKey.placeholder = keepKey ? "Configured; leave blank to keep it" : "Not configured";
 }
+function syncQaApiKeyPlaceholder(): void {
+  const id = qaPicker.provider();
+  const ownSaved = qaSavedProviders[id];
+  const ownKey = Boolean(ownSaved?.apiKeySet && sameLlmOrigin(qaFields.baseUrl.value, ownSaved.baseUrl));
+  const sharedSaved = savedProviders[id];
+  const sharedSavedKey = Boolean(sharedSaved?.apiKeySet && sameLlmOrigin(qaFields.baseUrl.value, sharedSaved.baseUrl));
+  const sharedDraftKey = Boolean(id && id === picker.provider() && llmFields.apiKey.value.trim() !== "" && sameLlmOrigin(qaFields.baseUrl.value, llmFields.baseUrl.value));
+  qaFields.apiKey.placeholder = ownKey
+    ? "Configured; leave blank to keep it"
+    : (sharedSavedKey || sharedDraftKey)
+      ? "Configured on this provider; leave blank to reuse it"
+      : "Not configured";
+}
 // 上一次保存留下的提示（「先选一家」之类）在人动手改了之后就过时了
 $("provider").addEventListener("change", () => {
   $<HTMLDetailsElement>("model-advanced").open = picker.provider() === "custom";
   syncApiKeyPlaceholder();
+  syncQaApiKeyPlaceholder();
   llmStatus.textContent = ""; renderStatus();
 });
 for (const input of Object.values(llmFields)) {
   for (const event of ["input", "change"]) input.addEventListener(event, () => {
-    if (input === llmFields.baseUrl) syncApiKeyPlaceholder();
+    if (input === llmFields.baseUrl || input === llmFields.apiKey) {
+      if (input === llmFields.baseUrl) syncApiKeyPlaceholder();
+      syncQaApiKeyPlaceholder();
+    }
+    if (input === llmFields.thinking) desiredThinking = normalizeThinkingMode(llmFields.thinking.value);
+    if (input === llmFields.thinkingEffort) desiredEffort = normalizeThinkingEffort(llmFields.thinkingEffort.value);
+    if (input === llmFields.model || input === llmFields.thinking || input === llmFields.thinkingEffort) syncThinkingControls();
     llmStatus.textContent = ""; renderStatus();
+  });
+}
+
+qaEnabledBox.addEventListener("change", () => {
+  qaPanel.hidden = !qaEnabledBox.checked;
+  if (qaEnabledBox.checked && !qaPicker.provider() && picker.provider()) {
+    const qaSelect = $<HTMLSelectElement>("qa-provider");
+    qaSelect.value = picker.provider();
+    qaSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    if (picker.provider() === "custom" && llmFields.baseUrl.value) {
+      qaFields.protocol.value = llmFields.protocol.value;
+      qaFields.baseUrl.value = llmFields.baseUrl.value;
+    }
+  }
+  syncQaApiKeyPlaceholder();
+  llmStatus.textContent = "";
+  renderStatus();
+});
+$("qa-provider").addEventListener("change", () => {
+  $<HTMLDetailsElement>("qa-model-advanced").open = qaPicker.provider() === "custom";
+  syncQaApiKeyPlaceholder();
+  llmStatus.textContent = "";
+  renderStatus();
+});
+for (const input of Object.values(qaFields)) {
+  for (const event of ["input", "change"]) input.addEventListener(event, () => {
+    if (input === qaFields.baseUrl) syncQaApiKeyPlaceholder();
+    if (input === qaFields.thinking) qaDesiredThinking = normalizeThinkingMode(qaFields.thinking.value);
+    if (input === qaFields.thinkingEffort) qaDesiredEffort = normalizeThinkingEffort(qaFields.thinkingEffort.value);
+    if (input === qaFields.model || input === qaFields.thinking || input === qaFields.thinkingEffort) syncQaThinkingControls();
+    llmStatus.textContent = "";
+    renderStatus();
   });
 }
 
@@ -431,7 +631,7 @@ $("consent-agree").addEventListener("click", async () => {
 });
 $("consent-revoke").addEventListener("click", () => void setConsent(null));
 
-function fillLlm(cfg: LlmConfig & { apiKeySet?: boolean; providers?: Record<string, PublicLlmProviderConfig> }): void {
+function fillLlm(cfg: LoadedLlm): void {
   fillConsent(cfg.consentAt ?? null);
   savedProviders = {};
   for (const [id, p] of Object.entries(cfg.providers ?? {})) {
@@ -440,6 +640,8 @@ function fillLlm(cfg: LlmConfig & { apiKeySet?: boolean; providers?: Record<stri
       protocol: p.protocol === "anthropic" ? "anthropic" : "openai",
       baseUrl: p.baseUrl,
       model: p.model,
+      thinking: normalizeThinkingMode(p.thinking),
+      thinkingEffort: normalizeThinkingEffort(p.thinkingEffort),
       apiKeySet: Boolean((p as { apiKeySet?: boolean; apiKey?: string }).apiKeySet ?? (p as { apiKey?: string }).apiKey),
     };
   }
@@ -448,6 +650,8 @@ function fillLlm(cfg: LlmConfig & { apiKeySet?: boolean; providers?: Record<stri
       protocol: cfg.protocol,
       baseUrl: cfg.baseUrl,
       model: cfg.model,
+      thinking: normalizeThinkingMode(cfg.thinking),
+      thinkingEffort: normalizeThinkingEffort(cfg.thinkingEffort),
       apiKeySet: Boolean(cfg.apiKeySet ?? cfg.apiKey),
     };
   }
@@ -457,11 +661,78 @@ function fillLlm(cfg: LlmConfig & { apiKeySet?: boolean; providers?: Record<stri
   picker.show({ ...cfg, providers: savedProviders });
   $<HTMLDetailsElement>("model-advanced").open = cfg.provider === "custom";
   saved = { baseUrl: cfg.baseUrl, apiKeySet: !!cfg.apiKeySet };
+
+  const qaCfg = {
+    ...DEFAULT_QA_LLM,
+    ...(cfg.qa ?? {}),
+    protocol: cfg.qa?.protocol === "anthropic" ? "anthropic" as const : "openai" as const,
+    thinking: normalizeThinkingMode(cfg.qa?.thinking),
+    thinkingEffort: normalizeThinkingEffort(cfg.qa?.thinkingEffort),
+  };
+  qaSavedProviders = {};
+  for (const [id, p] of Object.entries(cfg.qa?.providers ?? {})) {
+    if (!id || !p || typeof p !== "object") continue;
+    qaSavedProviders[id] = {
+      protocol: p.protocol === "anthropic" ? "anthropic" : "openai",
+      baseUrl: p.baseUrl,
+      model: p.model,
+      thinking: normalizeThinkingMode(p.thinking),
+      thinkingEffort: normalizeThinkingEffort(p.thinkingEffort),
+      apiKeySet: Boolean((p as { apiKeySet?: boolean; apiKey?: string }).apiKeySet ?? (p as { apiKey?: string }).apiKey),
+    };
+  }
+  if (qaCfg.provider && qaCfg.baseUrl) {
+    const ownKeySet = Boolean(cfg.qa?.apiKeySet ?? cfg.qa?.apiKey);
+    qaSavedProviders[qaCfg.provider] = {
+      protocol: qaCfg.protocol,
+      baseUrl: qaCfg.baseUrl,
+      model: qaCfg.model,
+      thinking: qaCfg.thinking,
+      thinkingEffort: qaCfg.thinkingEffort,
+      apiKeySet: ownKeySet,
+    };
+  }
+  // 翻译那边配过密钥的服务商在问答列表里也归入 Configured，切过去自动带出协议和地址，但不硬塞翻译的模型名。
+  const qaPickerProviders: Record<string, PublicLlmProviderConfig> = {};
+  for (const [id, p] of Object.entries(savedProviders)) {
+    qaPickerProviders[id] = {
+      protocol: p.protocol,
+      baseUrl: p.baseUrl,
+      model: "",
+      thinking: "default",
+      thinkingEffort: "default",
+      apiKeySet: p.apiKeySet,
+    };
+  }
+  for (const [id, p] of Object.entries(qaSavedProviders)) {
+    const shared = savedProviders[id];
+    qaPickerProviders[id] = {
+      ...p,
+      apiKeySet: p.apiKeySet || Boolean(shared?.apiKeySet && sameLlmOrigin(shared.baseUrl, p.baseUrl)),
+    };
+  }
+  qaEnabledBox.checked = Boolean(qaCfg.enabled);
+  qaPanel.hidden = !qaEnabledBox.checked;
+  qaFields.apiKey.value = "";
+  qaPicker.show({
+    provider: qaCfg.provider,
+    protocol: qaCfg.protocol,
+    baseUrl: qaCfg.baseUrl,
+    model: qaCfg.model,
+    thinking: qaCfg.thinking,
+    thinkingEffort: qaCfg.thinkingEffort,
+    apiKeySet: Boolean(cfg.qa?.apiKeySet ?? cfg.qa?.apiKey),
+    providers: qaPickerProviders,
+  });
+  $<HTMLDetailsElement>("qa-model-advanced").open = qaCfg.provider === "custom";
+  qaSaved = { baseUrl: qaCfg.baseUrl, apiKeySet: Boolean(cfg.qa?.apiKeySet ?? cfg.qa?.apiKey) };
+  syncQaApiKeyPlaceholder();
+
   llmFields.maxTokens.value = String(cfg.maxTokens);
   llmFields.timeout.value = String(Math.round(cfg.timeoutMs / 1000));
-  advancedEditor?.setModel(cfg);
+  advancedEditor?.setModel(cfg as LlmConfig);
   savedLlm = { ...cfg, providers: savedProviders };
-  llmBaseline = llmDraft();
+  llmBaseline = llmDraft(true);
   renderStatus();
 }
 
@@ -471,14 +742,23 @@ function clamp(input: HTMLInputElement, fallback: number, min: number, max: numb
   return Math.min(max, Math.max(min, v));
 }
 
-function collectLlm(): Partial<LlmConfig> {
+function collectLlm(): LlmConfigPatch {
   const advanced = advancedEditor?.model();
-  if (advanced && llmBaseline) {
-    const draft = llmDraft();
-    const connectionChanged = ["provider", "apiKey", "model", "baseUrl", "protocol"].some(key => draft[key] !== llmBaseline![key]);
+  const draft = llmDraft();
+  const primaryChanged = llmBaseline
+    ? ["provider", "apiKey", "model", "baseUrl", "protocol", "thinking", "thinkingEffort"].some(key => draft[key] !== llmBaseline![key])
+    : true;
+  const qaChanged = llmBaseline
+    ? ["qaEnabled", ...QA_DRAFT_KEYS].some(key => draft[key] !== llmBaseline![key])
+    : qaEnabledBox.checked;
+  if (advanced && llmBaseline && !primaryChanged && !qaChanged) {
     // Budgets can be edited before a provider is configured; they cannot redirect a request.
-    if (!connectionChanged) return advanced;
+    return advanced;
   }
+  if (!primaryChanged && !qaEnabledBox.checked && qaChanged) {
+    return { ...advanced, qa: { enabled: false } };
+  }
+
   let baseUrl: string;
   const model = llmFields.model.value.trim();
   const key = llmFields.apiKey.value.trim();
@@ -496,19 +776,61 @@ function collectLlm(): Partial<LlmConfig> {
   if (!key && !canKeepSavedKey && (providerSaved?.apiKeySet || saved.apiKeySet)) {
     throw new Error("The endpoint changed. Enter an API key for this provider; the previous key will not be sent to the new endpoint.");
   }
-  const patch: Partial<LlmConfig> = {
+  const patch: LlmConfigPatch = {
     provider: picker.provider(),
     protocol: llmFields.protocol.value === "anthropic" ? "anthropic" : "openai",
     baseUrl,
     model,
+    thinking: normalizeThinkingMode(llmFields.thinking.value),
+    thinkingEffort: normalizeThinkingEffort(llmFields.thinkingEffort.value),
     maxTokens: advanced?.maxTokens ?? clamp(llmFields.maxTokens, DEFAULT_LLM.maxTokens, 256, 8192),
     timeoutMs: advanced?.timeoutMs ?? clamp(llmFields.timeout, DEFAULT_LLM.timeoutMs / 1000, 5, 120) * 1000,
   };
   if (key) patch.apiKey = key;
+
+  if (qaEnabledBox.checked) {
+    const qaProvider = qaPicker.provider();
+    if (!qaProvider) throw new Error("Choose a Q&A provider, or turn off Use a separate model for Q&A.");
+    let qaBaseUrl: string;
+    try {
+      qaBaseUrl = normalizeLlmBaseUrl(qaFields.baseUrl.value);
+    } catch (err) {
+      $<HTMLDetailsElement>("qa-model-advanced").open = true;
+      throw new Error(`Q&A base URL: ${err instanceof Error ? err.message : "Enter a valid base URL."}`);
+    }
+    const qaModel = qaFields.model.value.trim();
+    if (!qaModel) throw new Error("Choose a Q&A model or enter its name from your provider's documentation.");
+    const qaKey = qaFields.apiKey.value.trim();
+    const qaOwnSaved = qaSavedProviders[qaProvider];
+    const sharedSaved = savedProviders[qaProvider];
+    const canKeepQaKey = Boolean(
+      (qaOwnSaved?.apiKeySet && sameLlmOrigin(qaBaseUrl, qaOwnSaved.baseUrl))
+      || (sharedSaved?.apiKeySet && sameLlmOrigin(qaBaseUrl, sharedSaved.baseUrl))
+      || (qaProvider === picker.provider() && key !== "" && sameLlmOrigin(qaBaseUrl, baseUrl)),
+    );
+    const anyKeyExisted = Boolean(
+      qaOwnSaved?.apiKeySet || qaSaved.apiKeySet || providerSaved?.apiKeySet || saved.apiKeySet || key !== "",
+    );
+    if (!qaKey && !canKeepQaKey && anyKeyExisted) {
+      throw new Error("Enter an API key for the Q&A provider; keys from another endpoint are not reused.");
+    }
+    patch.qa = {
+      enabled: true,
+      provider: qaProvider,
+      protocol: qaFields.protocol.value === "anthropic" ? "anthropic" : "openai",
+      baseUrl: qaBaseUrl,
+      model: qaModel,
+      thinking: normalizeThinkingMode(qaFields.thinking.value),
+      thinkingEffort: normalizeThinkingEffort(qaFields.thinkingEffort.value),
+      ...(qaKey ? { apiKey: qaKey } : {}),
+    };
+  } else if (qaChanged) {
+    patch.qa = { enabled: false };
+  }
   return patch;
 }
 
-async function saveLlm(patch: Partial<LlmConfig>): Promise<void> {
+async function saveLlm(patch: LlmConfigPatch): Promise<void> {
   const result = await chrome.runtime.sendMessage({ type: "llm:set", config: patch }) as { ok?: boolean; error?: string };
   if (!result?.ok) throw new Error(result?.error ?? "Unknown error");
   await loadLlm();
@@ -542,7 +864,7 @@ $("test-llm").addEventListener("click", async () => {
 });
 
 async function loadLlm(): Promise<void> {
-  const cfg = (await chrome.runtime.sendMessage({ type: "llm:get" })) as LlmConfig & { apiKeySet: boolean };
+  const cfg = (await chrome.runtime.sendMessage({ type: "llm:get" })) as LoadedLlm | undefined;
   fillLlm(cfg ?? { ...DEFAULT_LLM, apiKeySet: false });
   const u = (await chrome.runtime.sendMessage({ type: "llm:usage" })) as LlmUsage;
   $("usage").textContent = u.requests

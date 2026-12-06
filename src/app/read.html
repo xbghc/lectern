@@ -74,18 +74,19 @@
       <button id="reader-tools-close" class="reader-tools-handle" type="button" aria-label="Close reading tools" title="Close reading tools"><span></span></button>
       <div class="reader-tools-heading"><h2 id="reader-tools-title" tabindex="-1" autofocus>Reading tools</h2><button id="reader-gesture-help" class="iconbtn" type="button" aria-label="How reading controls work" title="How reading controls work"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 1.5-2.5 3M12 17h.01"/></svg></button></div>
       <div class="reader-tools-scroll">
-        <div class="reader-tools-bookmark-row"><button id="reader-bookmark" class="iconbtn" type="button" aria-pressed="false" aria-label="Add reading bookmark" title="Add reading bookmark" disabled><span data-icon="bookmark"></span><span id="reader-bookmark-label" class="visually-hidden">Add bookmark here</span></button><button id="bookmark-jump" class="reader-tools-action" type="button" hidden><span class="reader-tools-action-label">Go to bookmark<small id="bookmark-position"></small></span><span data-icon="chevron"></span></button></div>
+        <div class="reader-tools-bookmark-row"><button id="reader-bookmark" class="reader-tools-action" type="button" aria-pressed="false" aria-label="Add reading bookmark" title="Add reading bookmark" disabled><span data-icon="bookmark"></span><span id="reader-bookmark-label" class="reader-tools-action-label">Add bookmark here</span></button><button id="bookmark-jump" class="reader-tools-action" type="button" hidden><span data-icon="arrow"></span><span class="reader-tools-action-label">Go to bookmark<small id="bookmark-position"></small></span><span data-icon="chevron"></span></button></div>
         <p id="reader-tools-status" role="status" aria-live="polite"></p>
         <div class="reader-tools-menu">
           <button id="words" class="reader-tools-action" type="button" disabled><span data-icon="words"></span><span class="reader-tools-action-label">Article vocabulary</span><span id="words-n" class="reader-tools-count"></span><span data-icon="chevron"></span></button>
           <button id="shot" class="reader-tools-action" type="button" disabled><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/><rect x="6" y="6" width="12" height="12" rx="1"/><path d="m8 15 3-3 2 2 3-4"/></svg><span class="reader-tools-action-label">Screenshot translation</span><span data-icon="chevron"></span></button>
           <button id="translate-here" class="reader-tools-action" type="button" hidden><span data-icon="type"></span><span class="reader-tools-action-label">Enable translation on this page</span><span data-icon="chevron"></span></button>
+          <button id="refetch" class="reader-tools-action" type="button"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg><span class="reader-tools-action-label">Fetch article again</span><span data-icon="chevron"></span></button>
         </div>
         <div class="reader-tools-info"><div id="reader-source" class="reader-source"></div><span id="rprogress" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">0%</span></div>
       </div>
     </dialog>
     <dialog id="reader-intro" class="reader-contents" aria-labelledby="reader-intro-title">
-      <h2 id="reader-intro-title">Your screen is for reading</h2>
+      <h2 id="reader-intro-title" tabindex="-1" autofocus>Your screen is for reading</h2>
       <p>Tap the space on either side of the text to adjust size, background and font, or open contents and reading tools.</p>
       <p>Tap the shaded area or the panel handle to return to reading. Text stays in the same place.</p>
       <p>Tap a word to translate it when translation is enabled, or press and hold to select text.</p>
@@ -95,12 +96,13 @@
     <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
 
     <!-- 本文生词：从底部拉起的一张单子，和扩展的侧边栏是同一份内容 -->
-    <section id="sheet" class="sheet" hidden>
+    <section id="sheet" class="sheet" tabindex="-1" aria-label="Words from this article" hidden>
+      <div class="sheet-handle" aria-hidden="true"><span></span></div>
       <div class="sheet-head">
-        <span>Words from this article</span>
+        <span class="sheet-title">Words from this article</span>
+        <span id="sheet-count" class="sheet-count" hidden></span>
         <span class="grow"></span>
-        <button id="refetch" class="mini">Fetch article again</button>
-        <button id="sheet-close" class="mini">Collapse</button>
+        <button id="sheet-close" class="iconbtn" type="button" aria-label="Collapse" title="Collapse"><span data-icon="close"></span></button>
       </div>
       <div id="sheet-list"></div>
     </section>

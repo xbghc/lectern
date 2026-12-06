@@ -1,5 +1,5 @@
 import type { RuleChange, RuleChatTurn, RuleRejected } from "../types.ts";
-import { matchesUrlRule } from "./url.ts";
+import { matchesUrlRule, normalizeDomainRule, stripRootDot } from "./url.ts";
 
 /**
  * 用一句话改网址名单：「以后知乎别记了」「GitHub 上开着翻译」。
@@ -23,24 +23,20 @@ export const MAX_TURNS = 8;
 /** 一次最多提这么多条：再多就不是「一句话」能说清的，也没人会逐条看。 */
 const MAX_CHANGES = 30;
 
-const DOMAIN = /^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
-
-/**
- * 一条规则整理成名单里该有的样子；写法不对返回 null。和 matchesUrlRule 认的是同一套：
- * 裸域名（含子域，`*.` 前缀等价、去掉），或不带账号、查询参数、片段的完整 http(s) 网址（末尾的 `/` 去掉）。
- */
 export function normalizeUrlRule(raw: string): string | null {
   const value = raw.trim();
   if (/^https?:\/\//i.test(value)) {
     try {
       const u = new URL(value);
       if (u.username || u.password || u.search || u.hash) return null;
+      u.hostname = stripRootDot(u.hostname);
+      if (!u.hostname) return null;
       return u.origin + u.pathname.replace(/\/+$/, "");
     } catch {
       return null;
     }
   }
-  return DOMAIN.test(value) ? value.toLowerCase().replace(/^\*\./, "") : null;
+  return normalizeDomainRule(value);
 }
 
 const isUrl = (rule: string): boolean => /^https?:\/\//i.test(rule);

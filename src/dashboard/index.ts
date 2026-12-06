@@ -120,7 +120,10 @@ function show(pane: Pane, load = true): void {
   if ($("show-books")) $("show-books").hidden = pane !== "articles";
   if ($("import-book")) $("import-book").hidden = pane !== "books";
   if ($("words-search")) $("words-search").hidden = pane !== "words";
-  if (!document.body.classList.contains("app") && $("add-article")) $("add-article").hidden = pane !== "articles";
+  if (!document.body.classList.contains("app")) {
+    if ($("add-article")) $("add-article").hidden = pane !== "articles";
+    if ($("workspace-search")) $("workspace-search").hidden = pane !== "articles";
+  }
   document.body.dataset.pane = pane;
   if (document.body.classList.contains("app") && ["articles", "books", "words"].includes(pane)) {
     try { window.sessionStorage.setItem("lectern:home-pane", pane); } catch { /* Reading remains usable without browser preferences. */ }
@@ -377,7 +380,69 @@ function renderArticles(): void {
   const box = $("articles");
   box.textContent = "";
   if (list.length === 0) {
-    box.append(el("div", "empty", loose.length ? queueOnly ? "You're all caught up" : "No matching articles" : document.body.classList.contains("app") ? "Add an article to start reading" : "No reading history yet. Read an article for a while and it will appear here."));
+    const isApp = document.body.classList.contains("app");
+    const msg = loose.length
+      ? queueOnly ? "You're all caught up" : "No matching articles"
+      : isApp ? "Add an article to start reading" : "No reading history yet. Read an article for a while and it will appear here.";
+    if (isApp) {
+      const wrap = el("div", "empty-state");
+      const badge = el("div", "empty-icon");
+      badge.append(icon(q || filter ? "search" : "book"));
+      wrap.append(badge, el("div", "empty", msg));
+      if (!loose.length) {
+        const actions = el("div", "empty-actions-row");
+        const add = el("button", "secondary empty-action");
+        add.type = "button";
+        add.append(icon("plus"), "Paste URL");
+        add.addEventListener("click", () => $<HTMLDialogElement>("article-dialog")?.showModal());
+        actions.append(add);
+        if ($("show-books")) {
+          const shelf = el("button", "secondary empty-action", "Open bookshelf");
+          shelf.type = "button";
+          shelf.addEventListener("click", () => $("show-books").click());
+          actions.append(shelf);
+        }
+        wrap.append(actions);
+      } else if (q || filter) {
+        const clear = el("button", "secondary empty-action", "Clear filters");
+        clear.type = "button";
+        clear.addEventListener("click", () => {
+          finishFilter = "";
+          for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
+            b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === ""));
+          }
+          closeSearch();
+          renderArticles();
+        });
+        wrap.append(clear);
+      }
+      box.append(wrap);
+      return;
+    }
+    const wrap = el("div", "empty-state");
+    const badge = el("div", "empty-icon");
+    badge.append(icon(q || filter ? "search" : "book"));
+    wrap.append(badge, el("div", "empty", msg));
+    if (!loose.length && $("add-article")) {
+      const add = el("button", "secondary empty-action");
+      add.type = "button";
+      add.append(icon("plus"), "Add an article");
+      add.addEventListener("click", () => $("add-article").click());
+      wrap.append(add);
+    } else if (loose.length && (q || filter)) {
+      const clear = el("button", "secondary empty-action", "Clear filters");
+      clear.type = "button";
+      clear.addEventListener("click", () => {
+        finishFilter = "";
+        for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
+          b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === ""));
+        }
+        closeSearch();
+        renderArticles();
+      });
+      wrap.append(clear);
+    }
+    box.append(wrap);
     return;
   }
 
@@ -395,8 +460,10 @@ function renderArticles(): void {
     link.rel = "noreferrer";
     title.append(link);
 
+    const resuming = !document.body.classList.contains("app") && !a.finished && a.id === document.body.dataset.resumeArticle;
+    if (resuming) card.classList.add("is-resuming");
     const ratio = a.trackedWords > 0 ? Math.min(1, a.wordsRead / a.trackedWords) : 0;
-    const pill = el("span", `pill${a.finished ? " done" : ""}`, a.finished ? "Finished" : `${Math.round(ratio * 100)}%`);
+    const pill = el("span", `pill${a.finished ? " done" : resuming ? " resuming" : ""}`, a.finished ? "Finished" : resuming ? `Reading · ${Math.round(ratio * 100)}%` : `${Math.round(ratio * 100)}%`);
 
     const toggle = tracked(el("button", "mini", a.finished ? "Mark unfinished" : "Mark finished"), a.finished ? "articles.unfinish" : "articles.finish");
     toggle.addEventListener("click", async () => {
@@ -410,8 +477,8 @@ function renderArticles(): void {
         if (!r.article) throw new Error("This article record no longer exists");
         // 按 id 找现在那一份：等应答的工夫列表可能被后台刷新换过一遍，手里这个 a 已经不在 articles 里了
         Object.assign(articles.find((x) => x.id === a.id) ?? a, r.article);
-        renderArticles();
         void renderReadingHome(articles, speed, navigateHome, books);
+        renderArticles();
       } catch (err) {
         // 就写在按钮上：批量操作那行状态在列表最顶上，离这儿可能隔着几十张卡片
         toggle.disabled = false;
@@ -745,9 +812,17 @@ function setWordSearchOpen(open: boolean, focus = false): void {
   if (focus) $("q-word").focus();
 }
 
+function syncKindPills(): void {
+  const value = $<HTMLSelectElement>("kind-filter").value;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("#kind-pills button")) {
+    btn.setAttribute("aria-pressed", String((btn.dataset["kind"] ?? "") === value));
+  }
+}
+
 function clearWordFilters(): void {
   $<HTMLInputElement>("q-word").value = "";
   $<HTMLSelectElement>("kind-filter").value = "";
+  syncKindPills();
   wordSearchCounted = false;
   renderWords();
   setWordSearchOpen(true, true);
@@ -805,7 +880,19 @@ function renderWords(): void {
         clear.addEventListener("click", clearWordFilters); empty.append(clear);
       }
       box.append(empty);
-    } else box.append(el("div", "empty", snippets.length ? "No matching records" : "No saved translations yet. Select a word or sentence in an article to save it here with its explanation."));
+    } else {
+      const wrap = el("div", "empty-state");
+      const badge = el("div", "empty-icon");
+      badge.append(icon(q || kind ? "search" : "words"));
+      wrap.append(badge, el("div", "empty", snippets.length ? "No matching records" : "No saved translations yet. Select a word or sentence in an article to save it here with its explanation."));
+      if (q || kind) {
+        const clear = el("button", "secondary empty-action", "Clear filters");
+        clear.type = "button";
+        clear.addEventListener("click", clearWordFilters);
+        wrap.append(clear);
+      }
+      box.append(wrap);
+    }
     return;
   }
 
@@ -879,9 +966,8 @@ function renderWords(): void {
     const tr = el("div", "word-translation", s.translation);
 
     const sub = el("div", "sub");
-    const meta = el("span");
+    const meta = el("span", "word-meta");
     const hasMeta = fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text });
-    if (hasMeta && !app) sub.append(meta);
     const from = tracked(el("a", undefined, s.articleTitle || hostnameOf(s.url)), "words.source");
     from.href = s.url;
     from.target = "_blank";
@@ -913,11 +999,16 @@ function renderWords(): void {
         controls.prepend(chat);
       }
     } else {
+      const head = el("div", "word-head");
+      head.append(title);
+      if (hasMeta) head.append(meta);
+      row.prepend(head);
       const actions = el("details", "word-actions");
       const actionsToggle = tracked(el("summary"), "words.menu");
       actionsToggle.setAttribute("aria-label", `More actions for ${s.text}`);
       actionsToggle.append(icon("more"));
       actions.append(actionsToggle, controls);
+      if (s.cardId) row.append(el("span", "pill done word-review-pill", "In review"));
       const summary = el("div", "word-summary-row");
       summary.append(row, tr);
       if (s.context) summary.append(el("p", "word-context-preview", s.context));
@@ -984,7 +1075,16 @@ $("q-word").addEventListener("input", () => {
   wordSearchCounted = typed;
   renderWords();
 });
-$("kind-filter").addEventListener("change", () => { track("words.kind"); renderWords(); });
+$("kind-filter").addEventListener("change", () => { syncKindPills(); track("words.kind"); renderWords(); });
+for (const btn of document.querySelectorAll<HTMLButtonElement>("#kind-pills button")) {
+  btn.addEventListener("click", () => {
+    const select = $<HTMLSelectElement>("kind-filter");
+    const next = btn.dataset["kind"] ?? "";
+    if (select.value === next) return;
+    select.value = next;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
 $("words-search")?.addEventListener("click", () => {
   const opening = $("word-tools").hidden || hasWordFilter();
   setWordSearchOpen(opening, opening);
@@ -1017,6 +1117,12 @@ function paintBadge(): void {
   if (app) {
     $("words-review-label").textContent = dueWords ? "Review" : "All caught up";
     $("words-review")?.setAttribute("aria-label", dueWords ? `Review ${quantity(dueWords, "word")}` : "All caught up. Open vocabulary review");
+  } else if ($("words-review")) {
+    const btn = $("words-review");
+    btn.className = dueWords > 0 ? "primary" : "secondary";
+    const textNode = [...btn.childNodes].find((n) => n.nodeType === 3);
+    const label = dueWords > 0 ? "Start review " : "View review ";
+    if (textNode) textNode.textContent = label;
   }
   if ($("home-due-count")) $("home-due-count").textContent = String(total);
   $("seg-words-n").textContent = dueWords > 0 ? String(dueWords) : "";
@@ -1100,9 +1206,21 @@ function renderReview(): void {
 
   const item = queue[cursor];
   if (!item) {
-    area.append(
+    const wrap = el("div", "empty-state");
+    const badge = el("div", "empty-icon");
+    badge.append(icon("review"));
+    wrap.append(
+      badge,
       el("div", "empty", queue.length === 0 ? "No cards due now. Read an article and discover some new words." : "Review complete 🎉"),
     );
+    const back = el("button", "secondary empty-action", document.body.classList.contains("app") ? "Back to vocabulary" : "Back to reading");
+    back.type = "button";
+    back.addEventListener("click", () => {
+      if (document.body.classList.contains("app")) $("review-back")?.click();
+      else show("articles");
+    });
+    wrap.append(back);
+    area.append(wrap);
     return;
   }
 
@@ -1126,7 +1244,8 @@ function renderReview(): void {
   if (!revealed) {
     face.append(el("div", "note", `Appears in ${quantity(item.articleCount, "article")} · Reviews: ${item.card.reps}`));
     wrap.append(face);
-    const showBtn = el("button", "mini reveal", coarsePointer() ? "Show answer" : "Show answer (Space)");
+    const touchUi = coarsePointer() || document.body.classList.contains("app");
+    const showBtn = el("button", "mini reveal", touchUi ? "Show answer" : "Show answer (Space)");
     showBtn.style.marginTop = "14px";
     showBtn.addEventListener("click", () => reveal());
     wrap.append(showBtn);
@@ -1168,15 +1287,18 @@ const GRADES: Array<{ g: 1 | 2 | 3 | 4; label: string; key: string; hint: string
 ];
 
 function ratingControls(rate: (g: 1 | 2 | 3 | 4) => void): HTMLElement {
+  const touchUi = coarsePointer() || document.body.classList.contains("app");
   const wrap = el("div", "rating-controls");
   const bar = el("div", "grades");
   const help = el("details", "rating-help");
-  help.append(tracked(el("summary", undefined, "How to rate your recall"), "review.rating-help"));
+  const helpSummary = tracked(el("summary", undefined, "How to rate your recall"), "review.rating-help");
+  helpSummary.append(icon("chevron"));
+  help.append(helpSummary);
   for (const { g, label, key, hint } of GRADES) {
     const btn = el("button");
     btn.title = hint; btn.setAttribute("aria-label", `${label}: ${hint}`);
     // 键位提示只给有键盘的：手机上那个小数字按不了，徒增一行字
-    btn.append(document.createTextNode(label), ...(coarsePointer() ? [] : [el("small", undefined, key)]));
+    btn.append(document.createTextNode(label), ...(touchUi ? [] : [el("small", undefined, key)]));
     btn.addEventListener("click", () => rate(g));
     bar.append(btn);
     help.append(el("p", undefined, `${label} — ${hint}.`));
@@ -1427,7 +1549,8 @@ function renderArticleReview(): void {
       face.append(el("div", "note", "No recall questions were generated. You can view the outline."));
     }
     wrap.append(face);
-    const btn = el("button", "mini reveal", coarsePointer() ? "Show outline" : "Show outline (Space)");
+    const touchUi = coarsePointer() || document.body.classList.contains("app");
+    const btn = el("button", "mini reveal", touchUi ? "Show outline" : "Show outline (Space)");
     btn.style.marginTop = "14px";
     btn.addEventListener("click", () => revealArticle());
     wrap.append(btn);

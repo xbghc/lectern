@@ -1,4 +1,5 @@
 import type { LlmConfig, LlmProtocol } from "../types.ts";
+import { modelThinkingCapability, normalizeThinkingEffort, normalizeThinkingMode } from "./llmThinking.ts";
 import { normalizeLlmBaseUrl } from "./llmUrl.ts";
 
 /**
@@ -12,7 +13,8 @@ import { normalizeLlmBaseUrl } from "./llmUrl.ts";
  *   那个几乎没有第三方支持）。
  */
 
-type Wired = Pick<LlmConfig, "protocol" | "baseUrl" | "apiKey" | "model" | "maxTokens">;
+type Wired = Pick<LlmConfig, "protocol" | "baseUrl" | "apiKey" | "model" | "maxTokens"> &
+  Partial<Pick<LlmConfig, "thinking" | "thinkingEffort">>;
 
 const hostOf = (baseUrl: string): string => {
   try {
@@ -45,7 +47,105 @@ export function requestHeaders(config: Pick<LlmConfig, "protocol" | "baseUrl" | 
   };
 }
 
+const LEGACY_CLAUDE_BUDGET = /^(?:anthropic[-_])?claude-(?:3[-.]7|(?:sonnet|opus|haiku)-4(?:[-.](?:0|1|5))?(?:-\d{8})?$|4(?:[-.](?:0|1|5))-(?:sonnet|opus|haiku))/;
+
+/**
+ * 把「是否开启思考」与「思考强度」折成目标协议与服务商认得的请求体字段。
+ *
+ * 两项都为 `default`（或模型本身不支持）时什么都不加——既不打扰不认推理参数的模型，
+ * 也不会在强制推理模型上误传关闭参数导致 HTTP 400。
+ */
+function thinkingWire(config: Wired): { extra: Record<string, unknown>; maxTokens: number } {
+  const cap = modelThinkingCapability(config.model);
+  const thinking = cap.supportsThinking ? normalizeThinkingMode(config.thinking) : "default";
+  const effort = cap.supportsEffort && thinking !== "disabled" ? normalizeThinkingEffort(config.thinkingEffort) : "default";
+  if (thinking === "default" && effort === "default") {
+    return { extra: {}, maxTokens: config.maxTokens };
+  }
+
+  if (config.protocol === "anthropic") {
+    if (thinking === "disabled") {
+      return { extra: { thinking: { type: "disabled" } }, maxTokens: config.maxTokens };
+    }
+    const baseModel = config.model.trim().toLowerCase().split("/").pop()!.split(":")[0]!;
+    if (LEGACY_CLAUDE_BUDGET.test(baseModel)) {
+      const budget = { default: 2048, minimal: 1024, low: 1024, medium: 2048, high: 4096, max: 8192 }[effort];
+      return {
+        extra: { thinking: { type: "enabled", budget_tokens: budget } },
+        maxTokens: Math.max(config.maxTokens, budget + 1024),
+      };
+    }
+    const anthropicEffort = effort === "minimal" ? "low" : effort;
+    return {
+      extra: {
+        ...(thinking === "enabled" ? { thinking: { type: "adaptive" } } : {}),
+        ...(effort !== "default" ? { output_config: { effort: anthropicEffort } } : {}),
+      },
+      maxTokens: config.maxTokens,
+    };
+  }
+
+  const host = hostOf(config.baseUrl);
+  if (/(^|\.)openrouter\.ai$/.test(host)) {
+    if (thinking === "disabled") return { extra: { reasoning: { enabled: false } }, maxTokens: config.maxTokens };
+    return {
+      extra: {
+        reasoning: {
+          ...(thinking === "enabled" ? { enabled: true } : {}),
+          ...(effort !== "default" ? { effort } : {}),
+        },
+      },
+      maxTokens: config.maxTokens,
+    };
+  }
+  if (/(^|\.)(dashscope(-intl)?\.aliyuncs\.com|maas\.aliyuncs\.com)$/.test(host)) {
+    if (thinking === "disabled") return { extra: { enable_thinking: false }, maxTokens: config.maxTokens };
+    const qwenEffort = effort === "minimal" ? "low" : effort;
+    return {
+      extra: {
+        ...(thinking === "enabled" ? { enable_thinking: true } : {}),
+        ...(effort !== "default" ? { reasoning_effort: qwenEffort } : {}),
+      },
+      maxTokens: config.maxTokens,
+    };
+  }
+  if (/(^|\.)moonshot\.(cn|ai)$/.test(host)) {
+    if (thinking === "disabled") return { extra: { thinking: { type: "disabled" } }, maxTokens: config.maxTokens };
+    if (effort !== "default") {
+      return { extra: { reasoning_effort: effort === "minimal" ? "low" : effort }, maxTokens: config.maxTokens };
+    }
+    return { extra: { thinking: { type: "enabled" } }, maxTokens: config.maxTokens };
+  }
+  if (/(^|\.)(bigmodel\.cn|z\.ai)$/.test(host)) {
+    if (thinking === "disabled") return { extra: { thinking: { type: "disabled" } }, maxTokens: config.maxTokens };
+    const glmEffort = effort === "minimal" ? "low" : effort === "medium" ? "high" : effort;
+    return {
+      extra: {
+        ...(thinking === "enabled" ? { thinking: { type: "enabled" } } : {}),
+        ...(effort !== "default" ? { reasoning_effort: glmEffort } : {}),
+      },
+      maxTokens: config.maxTokens,
+    };
+  }
+  if (/(^|\.)deepseek\.com$/.test(host)) {
+    if (thinking === "disabled") return { extra: { thinking: { type: "disabled" } }, maxTokens: config.maxTokens };
+    const dsEffort = effort === "minimal" ? "low" : effort;
+    return {
+      extra: {
+        ...(thinking === "enabled" ? { thinking: { type: "enabled" } } : {}),
+        ...(effort !== "default" ? { reasoning_effort: dsEffort } : {}),
+      },
+      maxTokens: config.maxTokens,
+    };
+  }
+
+  if (thinking === "disabled") return { extra: { reasoning_effort: "none" }, maxTokens: config.maxTokens };
+  const openaiEffort = effort === "default" ? "medium" : effort === "max" ? "xhigh" : effort;
+  return { extra: { reasoning_effort: openaiEffort }, maxTokens: config.maxTokens };
+}
+
 export function requestBody(config: Wired, system: string, userText: string, stream: boolean): Record<string, unknown> {
+  const { extra, maxTokens } = thinkingWire(config);
   if (config.protocol === "openai") {
     return {
       model: config.model,
@@ -55,16 +155,18 @@ export function requestBody(config: Wired, system: string, userText: string, str
       ],
       // OpenAI 自己的新模型只认 max_completion_tokens（max_tokens 已弃用，推理模型直接报错）；
       // 兼容端点大多只认 max_tokens。按域名分，不按模型名猜。
-      [hostOf(config.baseUrl) === "api.openai.com" ? "max_completion_tokens" : "max_tokens"]: config.maxTokens,
+      [hostOf(config.baseUrl) === "api.openai.com" ? "max_completion_tokens" : "max_tokens"]: maxTokens,
+      ...extra,
       // 流式默认不报用量，要显式要；报在 [DONE] 之前单独的一块里
       ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
     };
   }
   return {
     model: config.model,
-    max_tokens: config.maxTokens,
+    max_tokens: maxTokens,
     system,
     messages: [{ role: "user", content: userText }],
+    ...extra,
     ...(stream ? { stream: true } : {}),
   };
 }

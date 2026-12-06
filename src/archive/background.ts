@@ -1,5 +1,5 @@
-import { assertDataIdentity, dataIdentity, syncDriver, trackChanges, withDataLock } from "../sync/storage.ts";
-import { recordKey, type SyncRecord } from "../sync/protocol.ts";
+import { assertDataIdentity, dataIdentity, notifyLocalMutation, projectRecords, syncDriver, trackChanges, withDataLock } from "../sync/storage.ts";
+import { object, recordKey, type SyncRecord } from "../sync/protocol.ts";
 import { syncRequest, scheduleSync, type SyncBinding } from "../sync/engine.ts";
 import { cacheBlob, cachedBlob } from "./cache.ts";
 import {
@@ -73,10 +73,45 @@ export async function saveArchive(payload: ArchiveCapture): Promise<{ ok: true; 
     await withDataLock(() => syncDriver().update(state => {
       if (state.deviceId !== deviceId) throw new Error("Local data was cleared. Save the article again.");
       const before = structuredClone(state.data);
+      const parentRecord = state.records[recordKey({ type: "article", id: manifest.articleId })];
+      if (state.data.deletedArticles?.[manifest.articleId] || parentRecord?.deleted) {
+        if (state.data.deletedArticles?.[manifest.articleId]) {
+          state.data.deletedArticles = { ...state.data.deletedArticles };
+          delete state.data.deletedArticles[manifest.articleId];
+        }
+        if (!state.data.articles?.[manifest.articleId]) {
+          state.data.articles = {
+            ...object(state.data.articles),
+            [manifest.articleId]: {
+              id: manifest.articleId,
+              url: manifest.url,
+              title: manifest.title,
+              totalWords: 0,
+              trackedWords: 0,
+              paragraphCount: 0,
+              wordsRead: 0,
+              readParagraphCount: 0,
+              sessionCount: 0,
+              totalMs: 0,
+              maxSessionMs: 0,
+              episodeCount: 0,
+              maxEpisodeMs: 0,
+              expectedMs: 0,
+              firstSeenTs: manifest.createdTs,
+              lastSeenTs: manifest.createdTs,
+              reachedBottom: false,
+              finished: false,
+              finishedTs: null,
+            },
+          };
+        }
+      }
       state.data[ARCHIVES_KEY] = { ...state.data[ARCHIVES_KEY], [manifest.articleId]: manifest };
       state.data[ARCHIVE_PENDING_KEY] = { ...state.data[ARCHIVE_PENDING_KEY], [manifest.articleId]: manifest };
       trackChanges(state, before, state.data);
+      projectRecords(state);
     }));
+    await notifyLocalMutation([ARCHIVES_KEY]);
     scheduleSync();
     return { ok: true, manifest, missing: missing.size };
   });

@@ -29,9 +29,9 @@
       /* 勾选框和上下的数字框左边对齐，不悬在那一列中间 */
       input[type="checkbox"] { accent-color: var(--primary); justify-self: start; margin-left: 0; }
       p a { color: var(--primary); }
-      input:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+      input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
       /* 越界的数保存时会被夹回区间里，先在框上亮出来。不用 :invalid——它连不踩 step 的数也算，而那些数是收的 */
-      input:out-of-range, input[aria-invalid="true"] { border-color: var(--danger); }
+      input:out-of-range, input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--danger); }
       button {
         font-family: var(--sans); font-size: 13px; padding: 7px 15px; border-radius: var(--radius-sm); cursor: pointer;
         border: 1px solid var(--line); background: var(--bg); color: var(--fg);
@@ -63,19 +63,67 @@
         box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14); font-size: 12px; line-height: 1.65; color: var(--fg-soft);
       }
       .info-pop p { margin: 0 0 8px; }
-      /* 服务商：上面搜，下面选。列表用原生 select，键盘和读屏都是现成的 */
-      .provider-picker { display: grid; gap: 6px; }
-      /* 右边那一栏有好几行高：标签对着第一行，不悬在半中间 */
+      /* 服务商选择器：单行触发按钮对齐其它输入框，展开后列表顶部内嵌搜索框 */
+      .provider-picker { position: relative; }
       .field.tall { align-items: start; }
       .field.tall > label { padding-top: 6px; }
-      .provider-picker input, .provider-picker select, #protocol {
-        width: 100%; padding: 5px 7px; font: inherit; font-size: 13px; color: var(--fg);
-        background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-sm);
+      #protocol, #thinking, #thinkingEffort, #qa-protocol, #qa-thinking, #qa-thinkingEffort {
+        appearance: none;
+        width: 100%; padding: 9px 32px 9px 11px; font: 400 13px var(--sans); color: var(--fg);
+        background-color: var(--card); border: 1px solid var(--line); border-radius: var(--radius-sm);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        background-repeat: no-repeat; background-position: right 11px center; cursor: pointer;
       }
-      .provider-picker select { padding: 2px; }
-      .provider-picker optgroup { color: var(--muted-foreground); font-style: normal; font-weight: 400; }
-      .provider-picker option { color: var(--fg); padding: 2px 6px; }
-      #protocol:disabled { color: var(--muted-foreground); }
+      #protocol:hover:not(:disabled), #thinking:hover:not(:disabled), #thinkingEffort:hover:not(:disabled),
+      #qa-protocol:hover:not(:disabled), #qa-thinking:hover:not(:disabled), #qa-thinkingEffort:hover:not(:disabled) {
+        border-color: var(--muted-foreground);
+      }
+      #protocol:disabled, #thinking:disabled, #thinkingEffort:disabled, #qa-protocol:disabled, #qa-thinking:disabled, #qa-thinkingEffort:disabled { color: var(--muted-foreground); opacity: 0.65; cursor: not-allowed; }
+      .select-wrap.is-disabled { cursor: not-allowed; }
+      button.provider-trigger {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        width: 100%; padding: 9px 11px; font: 400 13px var(--sans); text-align: left;
+        color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-sm);
+      }
+      button.provider-trigger:hover:not(:disabled) { border-color: var(--muted-foreground); }
+      button.provider-trigger:focus-visible, button.provider-trigger[aria-expanded="true"] {
+        border-color: var(--ring);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 25%, transparent);
+        outline: none;
+      }
+      .provider-trigger-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .provider-trigger-value.is-placeholder { color: var(--muted-foreground); }
+      .provider-trigger .ui-icon { width: 15px; height: 15px; color: var(--muted-foreground); transform: rotate(90deg); transition: transform 150ms; }
+      .provider-trigger[aria-expanded="true"] .ui-icon { transform: rotate(-90deg); }
+      .provider-menu {
+        position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 20;
+        background: var(--popover); color: var(--popover-foreground);
+        border: 1px solid var(--border); border-radius: var(--radius-md);
+        box-shadow: var(--shadow-popover); overflow: hidden;
+      }
+      .provider-search-bar {
+        display: flex; align-items: center; gap: 8px; padding: 0 11px;
+        border-bottom: 1px solid var(--border); background: var(--popover);
+      }
+      .provider-search-bar .ui-icon { width: 15px; height: 15px; color: var(--muted-foreground); }
+      .provider-search-bar input {
+        flex: 1; min-width: 0; width: 100%; padding: 9px 0; border: 0; border-radius: 0;
+        font: 400 13px var(--sans); color: var(--popover-foreground); background: transparent;
+        box-shadow: none; outline: none;
+      }
+      .provider-search-bar input:focus, .provider-search-bar input:focus-visible { border: 0; box-shadow: none; outline: none; }
+      .provider-listbox { max-height: 272px; overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
+      .provider-group + .provider-group { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line-soft); }
+      .provider-group-label { padding: 5px 8px 3px; font-size: 11px; font-weight: 500; color: var(--muted-foreground); user-select: none; }
+      .provider-option {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 7px 8px; border-radius: var(--radius-sm); font-size: 13px; line-height: 1.35;
+        color: var(--popover-foreground); cursor: pointer; user-select: none;
+      }
+      .provider-option-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .provider-option .ui-icon { width: 15px; height: 15px; color: var(--primary); }
+      .provider-option.is-active { background: var(--accent); color: var(--accent-foreground); }
+      .provider-empty { padding: 10px 8px 6px; font-size: 12px; color: var(--muted-foreground); }
       /*
        * 「同意把内容发给模型服务」的确认块。只在还没同意时出现，放在所有分区前面：
        * 这是用之前必须看到的一段话，不能收进哪个分区里等人去翻。同意之后整块收起，模型分区里留一行「已同意 · 撤回」。
@@ -183,7 +231,9 @@
         .field.check { grid-template-columns: 1fr auto; align-items: center; column-gap: 12px; }
         .field.check .hint { grid-column: 1 / -1; }
         /* 按拇指的尺寸给；输入框 16px 还能免掉 WebView 聚焦时的自动放大 */
-        input[type="number"], input[type="text"], input[type="password"] { font-size: 16px; padding: 9px 10px; }
+        input[type="number"], input[type="text"], input[type="password"], #protocol, #thinking, #thinkingEffort, #qa-protocol, #qa-thinking, #qa-thinkingEffort, button.provider-trigger, .provider-search-bar input { font-size: 16px; padding: 9px 10px; }
+        #protocol, #thinking, #thinkingEffort, #qa-protocol, #qa-thinking, #qa-thinkingEffort { padding-right: 32px; }
+        .provider-search-bar input { padding-inline: 0; }
         textarea { font-size: 13px; min-height: 110px; }
         button { font-size: 15px; padding: 10px 14px; }
         /* 一行四个按钮会碎成一堆窄条：让它们各占半行，状态文字独占一行 */
@@ -200,7 +250,7 @@
       fieldset { border:1px solid var(--border); border-radius:var(--radius-lg); padding:20px 24px; margin:24px 0; background:var(--card); box-shadow:var(--shadow-sm); }
       legend { padding:0 10px 0 0; font:600 16px var(--sans); }
       .field { grid-template-columns:190px 110px 1fr; gap:12px; margin:16px 0; }
-      input[type="text"], input[type="password"], input[type="number"], textarea, .provider-picker input, .provider-picker select, #protocol { border-radius: var(--radius-sm); background:var(--card); padding:9px 11px; }
+      input[type="text"], input[type="password"], input[type="number"], textarea { border-radius: var(--radius-sm); background:var(--card); padding:9px 11px; }
       button { border-radius: var(--radius-sm); background:var(--card); }
       .field.check input[type="checkbox"] { appearance:none; position:relative; width:35px; height:21px; border-radius:20px; background:var(--line); border:1px solid var(--line); cursor:pointer; }
       .field.check input[type="checkbox"]::before { content:''; position:absolute; left:2px; top:2px; width:15px; height:15px; border-radius:50%; background:var(--card); }
@@ -211,18 +261,24 @@
       .status-panel { background:var(--card); border-radius: var(--radius-md); }
       @media(min-width:960px) { body.has-nav{ --nav-left:max(24px,calc(50% - 490px)); margin-left:calc(var(--nav-left) + 210px); } .section-nav{ top:48px; width:180px; } }
       @media(max-width:560px) { body{padding-top:14px} .field{grid-template-columns:1fr} .field.check{grid-template-columns:1fr auto} h1{font-size:28px} fieldset{padding:18px 0;margin:20px 0} .field .wide{grid-column:auto} .field.check input[type="checkbox"]{width:39px;height:25px} .field.check input[type="checkbox"]::before{width:19px;height:19px} }
-      .provider-search-options { margin-top:8px; }
-      .provider-search-options summary, .model-advanced > summary { cursor:pointer; padding:12px 0; }
+      .model-advanced > summary { cursor:pointer; padding:12px 0; }
       .model-advanced { margin:18px 0; border-block:1px solid var(--line); }
       #llm-status:empty, #model-save-state:empty { display:none; }
       #llm-status { overflow-wrap:anywhere; }
       #test-llm { min-height:48px; }
-      #provider-doc { color:var(--primary); text-underline-offset:3px; }
+      #provider-doc, #qa-provider-doc { color:var(--primary); text-underline-offset:3px; }
+      .qa-model-panel { margin: 14px 0 18px; padding: 14px 16px 4px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg); }
+      .qa-model-panel[hidden] { display: none; }
+      .qa-model-heading { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--fg); }
       /* Extension-only layout. Android reuses the original form and its own section disclosures. */
       body.extension-settings { max-width:760px; padding:32px 24px 120px; }
       .extension-settings h1 { font-size:28px; letter-spacing:-.6px; margin-bottom:28px; }
-      .extension-settings > fieldset { margin:24px 0; padding:18px 22px 22px; border-radius:12px; }
-      .extension-settings > fieldset > legend { font-size:16px; padding:0 8px; }
+      .extension-settings > fieldset { margin:24px 0; padding:20px 22px 22px; border-radius:12px; }
+      .extension-settings > fieldset > legend { float:left; width:100%; margin:0 0 14px; padding:0 0 12px; border-bottom:1px solid var(--line-soft); font-size:15px; font-weight:600; line-height:1.4; }
+      .extension-settings > fieldset > :not(legend) { clear:both; }
+      .extension-settings > fieldset::after { content:""; display:block; clear:both; }
+      .extension-settings .info-pop { top:48px; left:22px; }
+      .extension-settings #provider-doc, .extension-settings #qa-provider-doc { display:inline-block; margin:-2px 0 6px 156px; font-size:12.5px; }
       .extension-settings .field { grid-template-columns:140px minmax(0,1fr); gap:8px 16px; margin:14px 0; }
       .extension-settings .field .wide { grid-column:2; width:100%; box-sizing:border-box; }
       .extension-settings .field .hint { grid-column:2; }
@@ -231,19 +287,50 @@
       .extension-settings .field.check input { width:35px; height:21px; }
       .extension-settings .field.check input::before { width:15px; height:15px; }
       .extension-settings .model-advanced { margin-top:16px; }
-      .extension-settings .model-advanced > summary, .extension-settings .provider-search-options > summary { min-height:32px; align-content:center; }
-      .extension-settings .site-rules-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
-      .extension-settings .site-rules-grid fieldset { min-width:0; margin:0; padding:0; border:0; background:none; }
-      .extension-settings .site-rules-grid legend { padding:0; font-size:13px; font-weight:500; }
-      .extension-settings .site-rules-grid p { min-height:40px; }
+      .extension-settings .model-advanced > summary,
+      .extension-settings .advanced-editor > summary,
+      .extension-settings .maintenance-section > summary {
+        list-style:none;
+        display:flex;
+        align-items:center;
+        justify-content:space-between;
+        gap:8px;
+        cursor:pointer;
+      }
+      .extension-settings .model-advanced > summary::-webkit-details-marker,
+      .extension-settings .advanced-editor > summary::-webkit-details-marker,
+      .extension-settings .maintenance-section > summary::-webkit-details-marker { display:none; }
+      .extension-settings .model-advanced > summary::after,
+      .extension-settings .advanced-editor > summary::after,
+      .extension-settings .maintenance-section > summary::after {
+        content:"";
+        width:7px;
+        height:7px;
+        border-right:1.6px solid var(--muted-foreground);
+        border-bottom:1.6px solid var(--muted-foreground);
+        transform:rotate(-45deg);
+        transition:transform 140ms ease;
+        flex:none;
+        margin-right:4px;
+      }
+      .extension-settings .model-advanced[open] > summary::after,
+      .extension-settings .advanced-editor[open] > summary::after,
+      .extension-settings .maintenance-section[open] > summary::after {
+        transform:rotate(45deg);
+      }
+      .extension-settings .model-advanced > summary { min-height:32px; font-size:13px; font-weight:500; }
+      .extension-settings .site-rules-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; align-items:start; }
+      body.extension-settings .site-rules-grid > fieldset { min-width:0; margin:0; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; }
+      .extension-settings .site-rules-grid legend { padding:0; font-size:13px; font-weight:600; }
+      .extension-settings .site-rules-grid p { min-height:102px; margin:6px 0 10px; }
       .extension-settings .site-rules-grid textarea { min-height:130px; }
-      .extension-settings .advanced-editor > summary { padding:4px 0; cursor:pointer; color:var(--muted-foreground); font-size:13px; }
+      .extension-settings .advanced-editor > summary { padding:4px 0; color:var(--muted-foreground); font-size:13px; }
       .extension-settings #advanced-json { display:block; box-sizing:border-box; width:100%; min-height:360px; max-height:60vh; resize:vertical; padding:16px; tab-size:2; font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre; overflow:auto; }
       .extension-settings #advanced-json-error { margin:8px 0; color:var(--destructive); overflow-wrap:anywhere; }
       .extension-settings .advanced-editor > button { margin-top:12px; }
       .extension-settings .maintenance-section + .maintenance-section { border-top:1px solid var(--line); margin-top:8px; padding-top:8px; }
-      .extension-settings .maintenance-section > summary { padding:10px 0; cursor:pointer; font-size:14px; }
-      .extension-settings .maintenance-section > fieldset { padding:8px 0 0; margin:0; border:0; background:none; }
+      .extension-settings .maintenance-section > summary { padding:10px 0; font-size:14px; font-weight:500; }
+      body.extension-settings .maintenance-section > fieldset { padding:8px 0 0; margin:0; border:0; border-radius:0; background:transparent; box-shadow:none; }
       .extension-settings .extension-reset { display:block; margin:28px 0 0; }
       .extension-settings .savebar { position:fixed; top:auto; bottom:0; left:0; right:0; margin:0; padding:12px 24px; background:var(--background); border-top:1px solid var(--line); box-shadow:0 -2px 8px #00000006; justify-content:flex-end; z-index:10; }
       .extension-settings .savebar #status { margin-right:auto; order:-1; }
@@ -255,9 +342,10 @@
       }
       @media (max-width:680px) {
         body.extension-settings { padding:20px 16px 120px; }
-        .extension-settings > fieldset { padding:14px 16px 16px; }
+        .extension-settings > fieldset { padding:16px; }
         .extension-settings .field { grid-template-columns:1fr; }
         .extension-settings .field .wide, .extension-settings .field .hint { grid-column:auto; }
+        .extension-settings #provider-doc, .extension-settings #qa-provider-doc { margin-left:0; }
         .extension-settings .site-rules-grid { grid-template-columns:1fr; }
         .extension-settings .site-rules-grid p { min-height:0; }
         .extension-settings .savebar { padding:12px 16px; }
@@ -314,11 +402,19 @@
     <fieldset id="sec-llm" data-nav="Model">
       <legend>Model connection</legend>
       <p class="muted small">Choose your provider, enter its API key and select a model.</p>
-      <div class="field tall">
-        <label for="provider">Provider</label>
+      <div class="field">
+        <label id="provider-label" for="provider-trigger">Provider</label>
         <div class="wide provider-picker">
-          <select id="provider" aria-label="Model provider"></select>
-          <details class="provider-search-options"><summary>Find a provider</summary><input id="provider-search" type="search" aria-label="Search model providers" autocomplete="off" spellcheck="false" /></details>
+          <select id="provider" aria-label="Model provider" hidden></select>
+          <button type="button" id="provider-trigger" class="provider-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="provider-listbox" aria-labelledby="provider-label provider-trigger-value">
+            <span id="provider-trigger-value" class="provider-trigger-value is-placeholder">Choose a provider</span>
+          </button>
+          <div id="provider-menu" class="provider-menu" hidden>
+            <div class="provider-search-bar">
+              <input id="provider-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="provider-listbox" aria-label="Search model providers" autocomplete="off" spellcheck="false" />
+            </div>
+            <div id="provider-listbox" class="provider-listbox" role="listbox" aria-labelledby="provider-label"></div>
+          </div>
         </div>
       </div>
       <div class="field">
@@ -331,6 +427,29 @@
         <datalist id="model-list"></datalist>
       </div>
       <a id="provider-doc" target="_blank" rel="noreferrer" hidden>Provider models and documentation</a>
+      <div class="field">
+        <label for="thinking">Thinking</label>
+        <div id="thinking-wrap" class="wide select-wrap">
+          <select id="thinking">
+            <option value="default">Model default</option>
+            <option value="enabled">Enabled</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="thinkingEffort">Thinking effort</label>
+        <div id="thinking-effort-wrap" class="wide select-wrap">
+          <select id="thinkingEffort">
+            <option value="default">Model default</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="max">Max</option>
+          </select>
+        </div>
+      </div>
       <details id="model-advanced" class="model-advanced">
         <summary>Advanced connection settings</summary>
         <div class="field">
@@ -343,6 +462,70 @@
         <p class="muted small">Selecting a provider fills its URL and protocol. Choose Custom endpoint for another service. Include the API version, such as https://api.example.com/v1. HTTPS is required except on localhost. Redirects, query parameters and fragments are not supported.</p>
         <p class="muted small">Provider catalog: <a href="https://models.dev" target="_blank" rel="noreferrer">models.dev</a>. API keys stay on this device and are excluded from exports. Changing the protocol, host or port requires a new key; the previous key is never sent to the new destination.</p>
       </details>
+      <div class="field check">
+        <label for="qaEnabled">Use a separate model for Q&amp;A</label>
+        <input id="qaEnabled" type="checkbox" />
+        <span class="hint">Use this model for follow-up questions, vocabulary chat and review explanations. Translation, URL detection, rule editing and article review continue to use the model above.</span>
+      </div>
+      <div id="qa-panel" class="qa-model-panel" hidden>
+        <p class="qa-model-heading">Q&amp;A model</p>
+        <div class="field">
+          <label id="qa-provider-label" for="qa-provider-trigger">Provider</label>
+          <div class="wide provider-picker">
+            <select id="qa-provider" aria-label="Q&amp;A model provider" hidden></select>
+            <button type="button" id="qa-provider-trigger" class="provider-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="qa-provider-listbox" aria-labelledby="qa-provider-label qa-provider-trigger-value">
+              <span id="qa-provider-trigger-value" class="provider-trigger-value is-placeholder">Choose a provider</span>
+            </button>
+            <div id="qa-provider-menu" class="provider-menu" hidden>
+              <div class="provider-search-bar">
+                <input id="qa-provider-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="qa-provider-listbox" aria-label="Search Q&amp;A model providers" autocomplete="off" spellcheck="false" />
+              </div>
+              <div id="qa-provider-listbox" class="provider-listbox" role="listbox" aria-labelledby="qa-provider-label"></div>
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="qa-apiKey">API key</label>
+          <input id="qa-apiKey" type="password" placeholder="Not configured" class="wide" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="qa-model">Model</label>
+          <input id="qa-model" type="text" class="wide" list="qa-model-list" autocomplete="off" spellcheck="false" />
+          <datalist id="qa-model-list"></datalist>
+        </div>
+        <a id="qa-provider-doc" target="_blank" rel="noreferrer" hidden>Provider models and documentation</a>
+        <div class="field">
+          <label for="qa-thinking">Thinking</label>
+          <div id="qa-thinking-wrap" class="wide select-wrap">
+            <select id="qa-thinking">
+              <option value="default">Model default</option>
+              <option value="enabled">Enabled</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="qa-thinkingEffort">Thinking effort</label>
+          <div id="qa-thinking-effort-wrap" class="wide select-wrap">
+            <select id="qa-thinkingEffort">
+              <option value="default">Model default</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+        </div>
+        <details id="qa-model-advanced" class="model-advanced">
+          <summary>Advanced connection settings</summary>
+          <div class="field">
+            <label for="qa-protocol">Protocol</label>
+            <select id="qa-protocol" class="wide"><option value="openai">OpenAI compatible (Chat Completions)</option><option value="anthropic">Anthropic compatible (Messages)</option></select>
+          </div>
+          <div class="field"><label for="qa-baseUrl">Base URL</label><input id="qa-baseUrl" type="text" class="wide" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1" /></div>
+        </details>
+      </div>
     <section id="consent" class="consent" hidden>
       <h2>Before you start: sharing content with your model provider</h2>
       <p>
@@ -510,7 +693,7 @@
     </fieldset>
     <fieldset id="sec-article-blacklist">
       <legend>Reading blocklist</legend>
-      <p class="muted small">One domain or full URL per line. Domains include subdomains; URLs include child paths. This does not affect translation.</p>
+      <p class="muted small">One domain or full http(s) URL per line (without <code>?query</code> or <code>#fragment</code>). Domains include subdomains; URLs include child paths. This does not affect translation.</p>
       <textarea id="excluded" spellcheck="false" placeholder="example.com&#10;https://example.org/search"></textarea>
     </fieldset>
     <fieldset id="sec-translation-allowlist">

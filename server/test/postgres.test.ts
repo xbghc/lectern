@@ -243,9 +243,9 @@ test('PostgreSQL atomic sync, user isolation, concurrency, restart and archive r
         database.recordLogs(user, validateLogs({ deviceId, platform, version, entries }));
       const failure = { kind: 'failure', entry: { ts: now - 60_000, source: 'translate', kind: 'parse', status: null, raw: '{"translation":' } };
       const trace = (status: string) => ({ kind: 'translation', entry: { id: 't1', ts: now - 30_000, status, text: 'leaks' } });
-      assert.equal(await send(logger.user.id, 'laptop', 'extension', '0.3.15', [failure, trace('error'), { kind: 'timing', entry: { ts: now - 60_000, totalMs: 900 } }]), 3);
-      // A resend changes nothing; the rewritten trace replaces its first upload.
-      await send(logger.user.id, 'laptop', 'extension', '0.3.15', [failure, trace('success')]);
+      assert.equal(await send(logger.user.id, 'laptop', 'extension', '0.3.15', [failure, failure, trace('error'), trace('error'), { kind: 'timing', entry: { ts: now - 60_000, totalMs: 900 } }]), 3);
+      // A resend changes nothing; the rewritten trace replaces its first upload even when sent twice in one batch.
+      await send(logger.user.id, 'laptop', 'extension', '0.3.15', [failure, trace('error'), trace('success')]);
       await send(logger.user.id, 'phone', 'app', '0.3.14', [{ kind: 'error', entry: { ts: now - 10_000, message: 'boom' } }]);
       await send(other.user.id, 'laptop', 'extension', '0.3.15', [failure]);
       const rows = await database.pool.query('SELECT device_id, kind, payload FROM client_logs WHERE user_id=$1 ORDER BY device_id, kind', [logger.user.id]);

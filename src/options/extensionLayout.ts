@@ -15,6 +15,8 @@ export function setupExtensionLayout(): void {
   for (const input of get("sec-translate").querySelectorAll<HTMLInputElement>("input[type=checkbox]")) input.style.removeProperty("width");
   get("sec-llm").querySelector(":scope > p")?.remove();
   get("model-advanced").querySelector("summary")!.textContent = "Endpoint";
+  const qaAdvanced = document.getElementById("qa-model-advanced")?.querySelector("summary");
+  if (qaAdvanced) qaAdvanced.textContent = "Endpoint";
 
   const sites = document.createElement("fieldset"); sites.id = "sec-sites";
   const sitesLegend = document.createElement("legend"); sitesLegend.textContent = "Sites";

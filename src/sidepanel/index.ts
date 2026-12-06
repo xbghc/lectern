@@ -1,6 +1,9 @@
 import type { Snippet } from "../types.ts";
 import { normalizeUrl, hostnameOf } from "../lib/url.ts";
 import { fillMeta } from "../lib/speak.ts";
+import { onSyncUpdated } from "../lib/syncUpdated.ts";
+import { decorateIcons, icon } from "../ui/icons.ts";
+import { quantity } from "../ui/text.ts";
 
 /**
  * 侧边栏：只显示**当前标签页这篇文章**的划词，边读边回看。
@@ -8,6 +11,7 @@ import { fillMeta } from "../lib/speak.ts";
  */
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+decorateIcons();
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -18,6 +22,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function renderEmpty(list: HTMLElement, message: string): void {
+  const wrap = el("div", "sp-empty-wrap");
+  const badge = el("div", "sp-empty-icon");
+  badge.append(icon("words"));
+  wrap.append(badge, el("div", "empty", message));
+  list.append(wrap);
 }
 
 async function currentTab(): Promise<chrome.tabs.Tab | undefined> {
@@ -31,19 +43,22 @@ async function render(): Promise<void> {
   catch (err) {
     // 后台刚醒或刚重启时会拒掉请求；不接的话这一栏就是一片空白
     list.textContent = "";
-    list.append(el("div", "empty", `Could not load: ${err instanceof Error ? err.message : String(err)}
-Select Refresh below to try again.`));
+    const count = document.getElementById("sp-count");
+    if (count) count.hidden = true;
+    renderEmpty(list, `Could not load: ${err instanceof Error ? err.message : String(err)}\nSelect Refresh below to try again.`);
   }
 }
 
 async function paint(list: HTMLElement): Promise<void> {
   const tab = await currentTab();
   list.textContent = "";
+  const count = document.getElementById("sp-count");
 
   const url = tab?.url;
   if (!url || !/^https?:/.test(url)) {
     $("where").textContent = "";
-    list.append(el("div", "empty", "The current tab is not a web page."));
+    if (count) count.hidden = true;
+    renderEmpty(list, "The current tab is not a web page.");
     return;
   }
 
@@ -55,28 +70,36 @@ async function paint(list: HTMLElement): Promise<void> {
   };
   const snippets = res?.snippets ?? [];
 
+  if (count) {
+    count.hidden = snippets.length === 0;
+    count.textContent = quantity(snippets.length, "record");
+  }
+
   if (snippets.length === 0) {
-    list.append(el("div", "empty", "No translations in this article yet.\nEnable translation and select text in the article to look it up."));
+    renderEmpty(list, "No translations in this article yet.\nEnable translation and select text in the article to look it up.");
     return;
   }
 
   for (const s of snippets) {
     const item = el("div", "item");
-    item.append(el("div", "t", s.text));
-    const meta = el("div", "m");
-    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) item.append(meta);
-    item.append(el("div", "tr", s.translation));
+    const head = el("div", "item-head");
+    head.append(el("span", "t", s.text));
+    const meta = el("span", "m");
+    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) head.append(meta);
+    if (s.cardId) head.append(el("span", "sp-status", "In review"));
+    item.append(head, el("div", "tr", s.translation));
+    if (s.context) item.append(el("blockquote", "ctx", s.context));
     if (s.contextNote) item.append(el("div", "n", s.contextNote));
     if (s.usage) item.append(el("div", "u", s.usage));
     if (s.vocab.length > 0) {
       const box = el("div", "vocab");
       for (const v of s.vocab) {
         const one = el("div", "v");
-        const head = el("div");
-        head.append(el("span", "vw", v.word));
+        const vHead = el("div");
+        vHead.append(el("span", "vw", v.word));
         const m = el("span", "vm");
-        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) head.append(m);
-        one.append(head, el("div", "vd", v.meaning));
+        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) vHead.append(m);
+        one.append(vHead, el("div", "vd", v.meaning));
         if (v.note) one.append(el("div", "vn", v.note));
         box.append(one);
       }
@@ -93,7 +116,7 @@ $("refresh").addEventListener("click", async () => {
   try { await render(); } finally { button.disabled = false; }
 });
 $("open-dash").addEventListener("click", () => {
-  void chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
+  void chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html#words") });
 });
 
 // 跟随当前标签：切换标签、页内跳转、以及后台写入新划词后都要刷新
@@ -104,5 +127,6 @@ chrome.tabs.onUpdated.addListener((_id, info, tab) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes["snippets"]) void render();
 });
+onSyncUpdated(() => void render());
 
 void render();

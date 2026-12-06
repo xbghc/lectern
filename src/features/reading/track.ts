@@ -373,6 +373,8 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
    */
   const positionCard = new PositionCard({
     onTop: () => {
+      const container = scrollRoot();
+      if (container) container.scrollTo({ top: 0, behavior: "instant" });
       window.scrollTo({ top: 0, behavior: "instant" });
       syncScrollBaseline();
     },
@@ -503,6 +505,7 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
   let odometer = 0;
   let lastWindowY = Math.round(window.scrollY);
   const containerTops = new WeakMap<Element, number>();
+  const scrollRoot = (el?: Element): Element | null => findScrollContainer(el ?? article.paragraphs[0]?.el);
 
   /*
    * 状态机没有终态：`maybeStart` 只看"此刻活跃吗"。收摊之后随便一个 scroll 都会开一个新
@@ -519,8 +522,10 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
    * 当成"用户真的滚了"——发呆判定（stall 之后必须有真实滚动才重新计时）
    * 就被一次程序性跳转骗过去了。
    */
-  const syncScrollBaseline = (): void => {
+  const syncScrollBaseline = (el?: Element): void => {
     lastWindowY = Math.round(window.scrollY);
+    const container = scrollRoot(el);
+    if (container) containerTops.set(container, Math.round(container.scrollTop));
   };
 
   const onScroll = (ev: Event): void => {
@@ -615,12 +620,13 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
    * 落点应当是本次 session 的起点，而不是文章开头。
    *
    * 该不该跳全在 lib/position.ts 里判，这里只负责跳得准。 */
+  const initialContainer = scrollRoot();
   const plan = planRestore({
     enabled: settings.restorePositionEnabled,
     pos: priorPosition,
     paragraphs: article.paragraphs,
     urlHash: location.hash,
-    scrollY: window.scrollY,
+    scrollY: initialContainer ? Math.max(window.scrollY, initialContainer.scrollTop) : window.scrollY,
     userScrolled: userMoved,
     restoreExact: isBookChapterId(articleId),
   });
@@ -652,8 +658,12 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
     // scrollIntoView 把段落顶怼到视口顶，再补上离开时滚进段落内部的那一段，
     // 画面才和当时一致——包括被吸顶导航挡住的那部分。
     const drift = el.getBoundingClientRect().top + offset;
-    if (Math.abs(drift) > 1) window.scrollBy({ top: drift, behavior: "instant" });
-    syncScrollBaseline();
+    if (Math.abs(drift) > 1) {
+      const container = scrollRoot(el);
+      if (container) container.scrollBy({ top: drift, behavior: "instant" });
+      else window.scrollBy({ top: drift, behavior: "instant" });
+    }
+    syncScrollBaseline(el);
   }
 
   function applyRestore(target: Element, plan: RestorePlan): void {
@@ -682,6 +692,18 @@ export async function startTracking(opts: TrackOptions): Promise<TrackController
       restoreTimers.add(t);
     });
   }
+}
+
+function findScrollContainer(el: Element | undefined): Element | null {
+  const doc = el?.ownerDocument;
+  const view = doc?.defaultView ?? (typeof window !== "undefined" ? window : null);
+  const compute = view?.getComputedStyle?.bind(view);
+  if (!compute) return null;
+  for (let cur = el?.parentElement ?? null; cur && cur !== doc?.body && cur !== doc?.documentElement; cur = cur.parentElement) {
+    const style = compute(cur);
+    if (/(auto|scroll|overlay)/.test(style.overflowY) && cur.scrollHeight > cur.clientHeight + 1) return cur;
+  }
+  return null;
 }
 
 async function extractWithRetry(signal?: AbortSignal): Promise<ReturnType<typeof extractArticle>> {

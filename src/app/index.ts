@@ -4,7 +4,7 @@ import "../dashboard/index.ts";
 import { go, readerUrl } from "./boot.ts";
 import { reasonOf } from "../lib/reason.ts";
 import { autoUpdate, skipVersion } from "./update.ts";
-import { native } from "./native.ts";
+import { hostHooks, native } from "./native.ts";
 import { localStorage } from "../sync/storage.ts";
 import { ARCHIVES_KEY, type ArchiveManifest } from "../archive/types.ts";
 import { cachedBlob } from "../archive/cache.ts";
@@ -98,6 +98,42 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[ARCHIVES_KEY]) void renderSavedArticles();
 });
 
+function stripHomeParams(...names: string[]): void {
+  const params = new URLSearchParams(location.search);
+  let changed = false;
+  for (const name of names) {
+    if (params.has(name)) {
+      params.delete(name);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const query = params.toString();
+  history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
+}
+
+hostHooks.beforeBack = () => {
+  const openDialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+  if (openDialog) {
+    openDialog.close();
+    return true;
+  }
+  const pane = document.body.dataset.pane;
+  if (pane === "review") {
+    $<HTMLElement>("review-back")?.click();
+    return true;
+  }
+  if (pane === "books" || pane === "stats") {
+    $<HTMLElement>("reading-back")?.click();
+    return true;
+  }
+  if (pane === "words") {
+    document.querySelector<HTMLElement>('.tab[data-tab="articles"]')?.click();
+    return true;
+  }
+  return false;
+};
+
 $("add").addEventListener("submit", (e) => {
   e.preventDefault();
   const url = pickUrl($<HTMLInputElement>("add-url").value);
@@ -114,6 +150,7 @@ if (shared) {
   const url = pickUrl(shared);
   if (url) location.replace(readerUrl(url));
   else {
+    stripHomeParams("share");
     hint.hidden = false;
     hint.textContent = "The shared content does not contain a URL.";
     $<HTMLDialogElement>("article-dialog").showModal();
@@ -333,7 +370,10 @@ window.addEventListener("focus-sync-updated", () => { void renderBooks(); });
 
 // 从文件管理器里点开一个 EPUB：宿主把 content:// 地址放在 ?epub= 里送过来
 const sharedBook = new URLSearchParams(location.search).get("epub");
-if (sharedBook) void importBook(sharedBook);
+if (sharedBook) {
+  stripHomeParams("epub");
+  void importBook(sharedBook);
+}
 
 /*
  * 开 App 时的自动更新（详见 update.ts 的 autoUpdate）：问一次有没有新版本（一天最多一次），

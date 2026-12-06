@@ -76,7 +76,12 @@ export function toList(v: unknown, max: number): string[] {
   const raw = Array.isArray(v) ? v : typeof v === "string" ? v.split("\n") : [];
   const out: string[] = [];
   for (const item of raw) {
-    const s = (typeof item === "string" ? item : String(item ?? "")).replace(BULLET, "").trim();
+    const s = (typeof item === "string" ? item : String(item ?? ""))
+      .replace(/[\u0000-\u001f]+/g, " ")
+      .replace(BULLET, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 4096);
     if (s) out.push(s);
     if (out.length >= max) break;
   }

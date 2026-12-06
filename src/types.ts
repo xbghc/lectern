@@ -294,7 +294,7 @@ export type PopupToBg =
   | { type: "article:review-grade"; articleId: string; grade: 1 | 2 | 3 | 4 }
   /* ---- LLM 配置（独立于 Settings，见 llm.ts 的说明）---- */
   | { type: "llm:get" }
-  | { type: "llm:set"; config: Partial<LlmConfig> }
+  | { type: "llm:set"; config: LlmConfigPatch }
   | { type: "llm:test" }
   | { type: "llm:usage" }
   /* ---- 诊断日志（设置页）---- */
@@ -439,7 +439,10 @@ export interface ExportBundle {
   articleReviews: ArticleReview[];
   articleCards: ArticleCard[];
   /** 不含 apiKey——导出文件常被随手分享。 */
-  llm: Omit<LlmConfig, "apiKey" | "consentAt"> & { apiKeySet: boolean };
+  llm: Omit<LlmConfig, "apiKey" | "consentAt" | "qa"> & {
+    apiKeySet: boolean;
+    qa?: ExportedLlmQaConfig;
+  };
 }
 
 /** 导入另一台设备的导出文件的结果。合并了什么见 lib/merge.ts 的 MergeReport。 */
@@ -605,17 +608,65 @@ export interface ReviewCardView {
  */
 export type LlmProtocol = "anthropic" | "openai";
 
+/**
+ * 是否开启模型的思考（推理）过程。
+ * `default` 不额外下发开关，由模型自身决定——避免非推理模型或强制思考模型因多传参数报 HTTP 400。
+ */
+export type LlmThinkingMode = "default" | "enabled" | "disabled";
+
+/** 模型的思考强度档位；`default` 表示不指定档位，沿用模型默认。 */
+export type LlmThinkingEffort = "default" | "minimal" | "low" | "medium" | "high" | "max";
+
 /** 单家模型服务的连接配置，按 provider id 记住，来回切换服务商时不必重新填写。 */
 export interface LlmProviderConfig {
   protocol: LlmProtocol;
   baseUrl: string;
   model: string;
   apiKey: string;
+  thinking?: LlmThinkingMode;
+  thinkingEffort?: LlmThinkingEffort;
 }
 
 /** 传给设置页的单家配置摘要：密钥只回传「设没设过」，不回显明文。 */
 export type PublicLlmProviderConfig = Omit<LlmProviderConfig, "apiKey"> & {
   apiKeySet: boolean;
+};
+
+/** 单独给「问答」（划词追问、生词对话、复习卡片讲解/出题）配的模型连接；未开启时直接沿用主模型（翻译模型）。 */
+export interface LlmQaConfig {
+  enabled: boolean;
+  provider: string;
+  protocol: LlmProtocol;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  thinking: LlmThinkingMode;
+  thinkingEffort: LlmThinkingEffort;
+}
+
+export type ExportedLlmQaConfig = Omit<LlmQaConfig, "apiKey"> & {
+  apiKeySet: boolean;
+};
+
+export type PublicLlmQaConfig = Omit<LlmQaConfig, "apiKey"> & {
+  apiKey: "";
+  apiKeySet: boolean;
+  providers: Record<string, PublicLlmProviderConfig>;
+};
+
+export type LlmConfigPatch = Omit<Partial<LlmConfig>, "qa"> & {
+  qa?: Partial<LlmQaConfig>;
+};
+
+export const DEFAULT_QA_LLM: LlmQaConfig = {
+  enabled: false,
+  provider: "",
+  protocol: "openai",
+  baseUrl: "",
+  model: "",
+  apiKey: "",
+  thinking: "default",
+  thinkingEffort: "default",
 };
 
 export interface LlmConfig {
@@ -629,6 +680,10 @@ export interface LlmConfig {
   /** 带版本段的接口根地址，例如 `https://api.openai.com/v1`；请求时在后面接 `/chat/completions` 或 `/messages`。 */
   baseUrl: string;
   model: string;
+  thinking: LlmThinkingMode;
+  thinkingEffort: LlmThinkingEffort;
+  /** 可选的独立问答模型配置；缺省或 `enabled: false` 时问答请求使用上面的主配置。 */
+  qa?: LlmQaConfig;
   /**
    * 输出上限。**这是上限不是花销**——只有真生成出来的 token 才计费，
    * 压低它换不来省钱，只换来"输出被 max_tokens 截断"。
@@ -655,6 +710,8 @@ export const DEFAULT_LLM: LlmConfig = {
   protocol: "openai",
   baseUrl: "",
   model: "",
+  thinking: "default",
+  thinkingEffort: "default",
   maxTokens: 4096,
   timeoutMs: 60_000,
   consentAt: null,

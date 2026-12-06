@@ -405,6 +405,8 @@ test('options form tracks unsaved changes, keeps blacklists on reset, and only t
     for (const id of ['finishRatio', 'idle', 'stall', 'ctxChars', 'maxTokens', 'timeout', 'sec-rule-chat']) {
       assert.equal(document.getElementById(id), null, `${id} is JSON-only or removed from extension settings`);
     }
+    assert.ok(document.getElementById('thinking'), 'thinking toggle stays in extension Model connection');
+    assert.ok(document.getElementById('thinkingEffort'), 'thinking effort stays in extension Model connection');
     editJson(value => { value.reading.finishRatio = .85; });
     type('excluded', 'https://example.com/search\nnews.example.com');
     assert.equal(bar.classList.contains('is-dirty'), true);
@@ -456,6 +458,41 @@ test('options form tracks unsaved changes, keeps blacklists on reset, and only t
     assert.equal(applied.finishRatio, .8571, 'native ratio precision survives saving');
     assert.equal((await chrome.runtime.sendMessage({ type: 'llm:get' })).timeoutMs, 18_501);
     assert.equal(bar.classList.contains('is-dirty'), false);
+
+    // Extension Model connection saves thinking & effort, and disables effort with a hover tooltip on unsupported models.
+    const select = (id, value) => { const el = document.getElementById(id); el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); };
+    select('thinking', 'enabled');
+    select('thinkingEffort', 'low');
+    assert.equal(bar.classList.contains('is-dirty'), true);
+    document.getElementById('save').click();
+    await settle();
+    const withThinking = await chrome.runtime.sendMessage({ type: 'llm:get' });
+    assert.equal(withThinking.thinking, 'enabled');
+    assert.equal(withThinking.thinkingEffort, 'low');
+    assert.equal(withThinking.timeoutMs, 18_501, 'saving thinking preserves Advanced JSON model budgets');
+    type('model', 'MiniMax-M3');
+    assert.equal(document.getElementById('thinkingEffort').disabled, true);
+    assert.match(document.getElementById('thinkingEffort').title, /does not support configuring thinking effort/);
+    revert.click();
+
+    // Separate Q&A model toggle unfolds Q&A controls, reuses the configured provider key, and saves independently.
+    const qaToggle = document.getElementById('qaEnabled');
+    assert.equal(document.getElementById('qa-panel').hidden, true);
+    assert.equal(document.getElementById('qa-model-advanced').querySelector('summary').textContent, 'Endpoint');
+    qaToggle.checked = true;
+    qaToggle.dispatchEvent(new Event('change', { bubbles: true }));
+    assert.equal(document.getElementById('qa-panel').hidden, false);
+    type('qa-model', 'qa-reasoning-model');
+    select('qa-thinking', 'enabled');
+    select('qa-thinkingEffort', 'high');
+    document.getElementById('save').click();
+    await settle();
+    const dualSaved = await chrome.runtime.sendMessage({ type: 'llm:get' });
+    assert.equal(dualSaved.qa.enabled, true);
+    assert.equal(dualSaved.qa.model, 'qa-reasoning-model');
+    assert.equal(dualSaved.qa.thinking, 'enabled');
+    assert.equal(dualSaved.qa.thinkingEffort, 'high');
+    assert.equal(dualSaved.qa.apiKey, '');
     assert.deepEqual(Array.from(dom.window.__previewErrors), []);
   } finally { close(); }
 
@@ -914,5 +951,79 @@ test('vocabulary chat lifts composer and word picker above mobile IME without do
     assert.equal(document.documentElement.style.getPropertyValue('--vv-bottom'), '0px');
     assert.equal(document.body.classList.contains('keyboard-open'), false);
     assert.deepEqual(Array.from(window.__previewErrors), []);
+  } finally { close(); }
+});
+
+test('options form rejects invalid URL rules with query strings and normalizes valid IDN rules on save', async () => {
+  const html = pages.options.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"options",state:"populated",tab:"articles"}</script>');
+  let close;
+  const dom = new JSDOM(html, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      close = window.close.bind(window); window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.HTMLTextAreaElement.prototype.reportValidity = () => false;
+    },
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+  try {
+    await settle();
+    const { document, Event, chrome } = dom.window;
+    const excluded = document.getElementById('excluded');
+    excluded.value = 'https://example.com/search?q=1';
+    excluded.dispatchEvent(new Event('input'));
+    document.getElementById('save').click();
+    await settle();
+    assert.equal(excluded.getAttribute('aria-invalid'), 'true');
+    assert.match(document.getElementById('status').textContent, /Invalid rule in Reading blocklist/);
+
+    excluded.value = 'münchen.de\nhttps://example.com./search/';
+    excluded.dispatchEvent(new Event('input'));
+    document.getElementById('save').click();
+    await settle();
+    assert.equal(excluded.getAttribute('aria-invalid'), null);
+    const saved = await chrome.runtime.sendMessage({ type: 'settings:get' });
+    assert.deepEqual(saved.articleExcludedUrls, ['xn--mnchen-3ya.de', 'https://example.com/search']);
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
+  } finally { close(); }
+});
+
+test('Android home screen beforeBack closes dialogs and steps back through sub-panes to articles before exiting', async () => {
+  const html = pages.app.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"app",state:"populated",tab:"review"}</script>');
+  let close;
+  const dom = new JSDOM(html, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      close = window.close.bind(window); window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.Native = { version: () => '0.3.32' };
+      window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+      window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); };
+    },
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+  try {
+    await settle();
+    const { document, __fsHost } = dom.window;
+    assert.equal(document.body.dataset.pane, 'review');
+    assert.equal(__fsHost.beforeBack(), true, 'review steps back to words');
+    assert.equal(document.body.dataset.pane, 'words');
+    assert.equal(__fsHost.beforeBack(), true, 'words steps back to articles');
+    assert.equal(document.body.dataset.pane, 'articles');
+
+    document.getElementById('show-books').click();
+    assert.equal(document.body.dataset.pane, 'books');
+    assert.equal(__fsHost.beforeBack(), true, 'books steps back to articles');
+    assert.equal(document.body.dataset.pane, 'articles');
+
+    document.getElementById('article-dialog').showModal();
+    assert.equal(document.getElementById('article-dialog').open, true);
+    assert.equal(__fsHost.beforeBack(), true, 'open dialog closes first');
+    assert.equal(document.getElementById('article-dialog').open, false);
+
+    assert.equal(__fsHost.beforeBack(), false, 'root articles pane hands back to host finish()');
+    await settle();
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
   } finally { close(); }
 });

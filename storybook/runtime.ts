@@ -127,10 +127,10 @@ Object.assign(chrome.tabs, {
   query: async () => [{ id: 1, windowId: 1, active: true, url: ARTICLE_URL, title: seed.articles[0]!.title }],
   sendMessage: async (_id: number, msg: { type: string; enabled?: boolean; paused?: boolean }) => {
     const settings = (await storage.get('settings')).settings as Settings;
-    if (msg.type === 'page:translate-here') { translationWanted = true; translationPaused = false; }
-    if (msg.type === 'page:translation-toggle') { translationPaused = !msg.enabled; if (msg.enabled) translationWanted = true; }
-    if (msg.type === 'page:reading-pause') pageState = { ...pageState, readingPaused: msg.paused, activeSince: msg.paused ? null : Date.now() };
     const site = matchesUrlRules(ARTICLE_URL, settings.translationAllowedUrls);
+    if (msg.type === 'page:translate-here') { translationWanted = true; translationPaused = false; }
+    if (msg.type === 'page:translation-toggle') { translationPaused = !msg.enabled; if (msg.enabled && !site) translationWanted = true; }
+    if (msg.type === 'page:reading-pause') pageState = { ...pageState, readingPaused: msg.paused, activeSince: msg.paused ? null : Date.now() };
     pageState.translation = { enabled: settings.translateEnabled && !translationPaused && (site || translationWanted), globallyEnabled: settings.translateEnabled, scope: site ? 'site' : 'page', paused: translationPaused };
     return pageState;
   },

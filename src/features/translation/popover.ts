@@ -31,7 +31,7 @@ const EXPECTED_HEIGHT: Record<SnippetKind, number> = { word: 270, phrase: 400, s
 
 const CSS = `
 :host { all: initial; color-scheme: light dark; }
-button:focus-visible, input:focus-visible { outline: 2px solid #a1a1aa; outline-offset: 2px; }
+button:focus-visible, input:focus-visible, [tabindex="0"]:focus-visible { outline: 2px solid #a1a1aa; outline-offset: 2px; }
 .box {
   /*
    * 挂在宿主里，宿主冻结成定位那一刻的视口（见 freeze）：页面滚动时浮层由浏览器带着和原文一起挪，
@@ -223,12 +223,78 @@ button:active { background: #f4f4f5; border-color: #18181b; color: #18181b; }
 }
 
 .reader-sheet-backdrop { position:fixed; inset:0; background:rgba(36,30,22,.17); pointer-events:auto; }
-.box.reader-sheet { position:fixed; width:100%; max-width:none; border-radius:18px 18px 0 0; padding:20px 22px calc(22px + max(env(safe-area-inset-bottom),var(--inset-bottom,0px))); box-shadow:0 -10px 35px rgba(36,27,21,.15); overscroll-behavior:contain; }
+.box.reader-sheet {
+  position:fixed; width:100%; max-width:none; border-radius:18px 18px 0 0;
+  border-color:var(--reader-sheet-border, #e4e4e7);
+  background:var(--reader-sheet-bg, #ffffff);
+  color:var(--reader-sheet-fg, #09090b);
+  padding:20px max(22px, env(safe-area-inset-right), var(--inset-right, 0px)) calc(22px + max(env(safe-area-inset-bottom), var(--inset-bottom, 0px))) max(22px, env(safe-area-inset-left), var(--inset-left, 0px));
+  box-shadow:0 -10px 35px rgba(36,27,21,.15);
+  overscroll-behavior:contain;
+  translate:0 var(--sheet-drag-y, 0px);
+}
+.box.reader-sheet.keyboard-open { padding-bottom:14px; }
+@media (prefers-color-scheme: dark) {
+  .box.reader-sheet {
+    border-color:var(--reader-sheet-border, #27272a);
+    background:var(--reader-sheet-bg, #18181b);
+    color:var(--reader-sheet-fg, #fafafa);
+  }
+}
+.reader-sheet .meta, .reader-sheet .vm, .reader-sheet .vn, .reader-sheet .qq, .reader-sheet .usage::before { color:var(--reader-sheet-muted-fg, #71717a); }
+.reader-sheet .note, .reader-sheet .usage, .reader-sheet .vd, .reader-sheet .aa { color:var(--reader-sheet-soft-fg, #3f3f46); }
+.reader-sheet .ctx, .reader-sheet .vocab, .reader-sheet .ask { border-top-color:var(--reader-sheet-border, #f4f4f5); }
+.reader-sheet button:not(.iconbtn) { background:var(--reader-sheet-input-bg, #ffffff); color:var(--reader-sheet-soft-fg, #3f3f46); border-color:var(--reader-sheet-border, #e4e4e7); min-height:44px; }
+.reader-sheet button:not(.iconbtn):active { background:var(--reader-sheet-wash, #f4f4f5); color:var(--reader-sheet-fg, #18181b); border-color:var(--reader-sheet-fg, #18181b); }
+.reader-sheet .iconbtn { color:var(--reader-sheet-muted-fg, #71717a); min-height:44px; min-width:44px; }
+.reader-sheet .iconbtn:active { color:var(--reader-sheet-fg, #18181b); background:var(--reader-sheet-wash, #f4f4f5); border-radius:8px; }
+.reader-sheet .qin { font-size:16px; min-height:44px; background:var(--reader-sheet-input-bg, #ffffff); color:var(--reader-sheet-fg, #09090b); border-color:var(--reader-sheet-border, #e4e4e7); }
+.reader-sheet .qin:focus { border-color:var(--reader-sheet-primary, #18181b); }
+.reader-sheet .err { color:var(--reader-sheet-err, #a16207); }
+@media (prefers-color-scheme: dark) {
+  .reader-sheet .meta, .reader-sheet .vm, .reader-sheet .vn, .reader-sheet .qq, .reader-sheet .usage::before { color:var(--reader-sheet-muted-fg, #a1a1aa); }
+  .reader-sheet .note, .reader-sheet .usage, .reader-sheet .vd, .reader-sheet .aa { color:var(--reader-sheet-soft-fg, #d4d4d8); }
+  .reader-sheet .ctx, .reader-sheet .vocab, .reader-sheet .ask { border-top-color:var(--reader-sheet-border, #27272a); }
+  .reader-sheet button:not(.iconbtn) { background:var(--reader-sheet-input-bg, #09090b); color:var(--reader-sheet-soft-fg, #d4d4d8); border-color:var(--reader-sheet-border, #3f3f46); }
+  .reader-sheet button:not(.iconbtn):active { background:var(--reader-sheet-wash, #3f3f46); color:var(--reader-sheet-fg, #fafafa); border-color:var(--reader-sheet-fg, #fafafa); }
+  .reader-sheet .iconbtn { color:var(--reader-sheet-muted-fg, #a1a1aa); }
+  .reader-sheet .iconbtn:active { color:var(--reader-sheet-fg, #fafafa); background:var(--reader-sheet-wash, #27272a); }
+  .reader-sheet .qin { background:var(--reader-sheet-input-bg, #09090b); color:var(--reader-sheet-fg, #fafafa); border-color:var(--reader-sheet-border, #3f3f46); }
+  .reader-sheet .qin:focus { border-color:var(--reader-sheet-primary, #fafafa); }
+  .reader-sheet .err { color:var(--reader-sheet-err, #facc15); }
+}
+.reader-sheet-handle {
+  position:sticky; top:-20px; z-index:1;
+  display:flex; justify-content:center; align-items:center;
+  margin:-20px -22px 6px; padding:12px 0 10px;
+  background:inherit; cursor:pointer; touch-action:none;
+  -webkit-user-select:none; user-select:none;
+}
+.reader-sheet-handle span {
+  width:36px; height:4px; border-radius:999px;
+  background:var(--reader-sheet-border, #d4d4d8);
+}
+.reader-sheet-handle:active span { background:var(--reader-sheet-muted-fg, #71717a); }
+@media (prefers-color-scheme: dark) {
+  .reader-sheet-handle span { background:var(--reader-sheet-border, #52525b); }
+}
 .reader-sheet:focus { outline:none; }
 .reader-sheet .term { font-size:28px; }
 .reader-sheet .tr { font-size:18px; margin:12px 0; }
 .reader-sheet .note, .reader-sheet .usage { font-size:13px; line-height:1.8; }
-.reader-sheet .qin { font-size:16px; }
+.reader-sheet .ph {
+  display:inline-flex; align-items:center; min-height:34px;
+  padding:3px 2px; margin:-3px -2px; border-bottom:0;
+  text-decoration:underline dotted currentColor; text-underline-offset:4px;
+}
+@keyframes reader-sheet-enter { from { transform:translateY(16px); opacity:0; } to { transform:translateY(0); opacity:1; } }
+@media (prefers-reduced-motion: no-preference) {
+  .box.reader-sheet { animation:reader-sheet-enter 160ms cubic-bezier(0.2, 0, 0, 1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation:none; border-style:dotted; border-top-style:solid; }
+  .box.reader-sheet, .reader-sheet-backdrop { animation:none !important; transition:none !important; translate:none !important; }
+}
 `;
 
 /** 一问的长度上限。追问是「就这一段再问一句」，不是往这里贴一段材料。 */
@@ -335,6 +401,9 @@ export class Popover {
   private repositioning = false;
   private recognizing = false;
   private sheetCleanup: (() => void) | null = null;
+  private sheetHandle: HTMLDivElement | null = null;
+  private resetSheetDismiss: (() => void) | null = null;
+  private focusTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(actions: PopoverActions, typewriter: TypewriterDeps = {}) {
     this.actions = actions;
@@ -420,7 +489,14 @@ export class Popover {
     if (this.actions.presentation === "sheet") {
       const backdrop = document.createElement("div"); backdrop.className = "reader-sheet-backdrop";
       let dismissed = false;
-      const dismiss = (): void => { if (!dismissed) { dismissed = true; this.actions.onClose?.(); } };
+      this.resetSheetDismiss = () => { dismissed = false; };
+      const dismiss = (): void => {
+        if (!dismissed) {
+          dismissed = true;
+          box.style.removeProperty("--sheet-drag-y");
+          this.actions.onClose?.();
+        }
+      };
       backdrop.addEventListener("click", dismiss);
       let touch: { id: number; y: number } | null = null;
       backdrop.addEventListener("touchstart", event => {
@@ -445,6 +521,93 @@ export class Popover {
         wheelDistance += delta;
         if (Math.abs(wheelDistance) >= SHEET_DISMISS_PX) dismiss();
       }, { passive: true });
+
+      const handle = document.createElement("div");
+      handle.className = "reader-sheet-handle";
+      handle.setAttribute("aria-hidden", "true");
+      handle.append(document.createElement("span"));
+      this.sheetHandle = handle;
+      let handleDrag: { id: number; x: number; y: number } | null = null;
+      let suppressHandleClick = false;
+      const setSheetDrag = (px: number): void => {
+        const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (px > 0 && !reduce) box.style.setProperty("--sheet-drag-y", `${Math.round(px)}px`);
+        else box.style.removeProperty("--sheet-drag-y");
+      };
+      const resetHandleDrag = (): void => {
+        const id = handleDrag?.id;
+        handleDrag = null;
+        setSheetDrag(0);
+        if (id !== undefined && handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
+      };
+      handle.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || event.isPrimary === false) return;
+        suppressHandleClick = false;
+        handleDrag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+        handle.setPointerCapture?.(event.pointerId);
+      });
+      handle.addEventListener("pointermove", event => {
+        if (!handleDrag || handleDrag.id !== event.pointerId) return;
+        const dx = event.clientX - handleDrag.x;
+        const dy = event.clientY - handleDrag.y;
+        if (Math.hypot(dx, dy) >= 6) suppressHandleClick = true;
+        if (dy > 0 && dy > Math.abs(dx)) setSheetDrag(dy);
+        else setSheetDrag(0);
+        if (dy >= SHEET_DISMISS_PX && dy > Math.abs(dx)) {
+          resetHandleDrag();
+          dismiss();
+        }
+      });
+      handle.addEventListener("pointerup", event => { if (handleDrag?.id === event.pointerId) resetHandleDrag(); });
+      handle.addEventListener("pointercancel", event => { if (handleDrag?.id === event.pointerId) resetHandleDrag(); });
+      handle.addEventListener("click", event => {
+        if (suppressHandleClick) {
+          suppressHandleClick = false;
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        event.stopPropagation();
+        dismiss();
+      });
+
+      // Swipe-down-to-dismiss inside the sheet when scrolled to top (scrollTop <= 0) or pulling the handle.
+      let sheetTouch: { id: number; x: number; y: number; fromHandle: boolean } | null = null;
+      const resetSheetTouch = (): void => {
+        sheetTouch = null;
+        setSheetDrag(0);
+      };
+      box.addEventListener("touchstart", event => {
+        const first = event.touches[0];
+        const fromHandle = (event.target as Element | null)?.closest(".reader-sheet-handle") !== null;
+        if (event.touches.length !== 1 || !first || (!fromHandle && box.scrollTop > 0) || this.holdsSelection()) {
+          resetSheetTouch();
+          return;
+        }
+        sheetTouch = { id: first.identifier, x: first.clientX ?? 0, y: first.clientY, fromHandle };
+      }, { passive: true });
+      box.addEventListener("touchmove", event => {
+        const current = event.touches[0];
+        if (!current || !sheetTouch || event.touches.length !== 1 || current.identifier !== sheetTouch.id || this.holdsSelection()) {
+          resetSheetTouch();
+          return;
+        }
+        const dx = (current.clientX ?? 0) - sheetTouch.x;
+        const dy = current.clientY - sheetTouch.y;
+        if (!sheetTouch.fromHandle && (box.scrollTop > 0 || dy < -6)) {
+          resetSheetTouch();
+          return;
+        }
+        if (dy > 0 && dy > Math.abs(dx)) setSheetDrag(dy);
+        else setSheetDrag(0);
+        if (dy >= SHEET_DISMISS_PX && dy > Math.abs(dx)) {
+          resetSheetTouch();
+          dismiss();
+        }
+      }, { passive: true });
+      box.addEventListener("touchend", resetSheetTouch, { passive: true });
+      box.addEventListener("touchcancel", resetSheetTouch, { passive: true });
+
       root.append(backdrop);
       box.classList.add("reader-sheet"); box.setAttribute("role", "dialog"); box.setAttribute("aria-label", "Translation and explanation"); box.setAttribute("aria-modal", "true");
       box.tabIndex = -1;
@@ -452,7 +615,15 @@ export class Popover {
       window.addEventListener("resize", resize);
       window.visualViewport?.addEventListener("resize", resize);
       window.visualViewport?.addEventListener("scroll", resize);
-      this.sheetCleanup = () => { window.removeEventListener("resize", resize); window.visualViewport?.removeEventListener("resize", resize); window.visualViewport?.removeEventListener("scroll", resize); };
+      // Android 15+ edge-to-edge hosts update `--inset-ime` on documentElement.style even when visualViewport does not resize.
+      const observer = typeof MutationObserver === "function" ? new MutationObserver(resize) : null;
+      observer?.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+      this.sheetCleanup = () => {
+        observer?.disconnect();
+        window.removeEventListener("resize", resize);
+        window.visualViewport?.removeEventListener("resize", resize);
+        window.visualViewport?.removeEventListener("scroll", resize);
+      };
       box.addEventListener("keydown", event => {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); return; }
         if (event.key !== "Tab") return;
@@ -543,13 +714,28 @@ export class Popover {
   private position(): void {
     const box = this.box;
     if (box && this.actions.presentation === "sheet") {
+      const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0;
       const viewport = window.visualViewport;
-      const height = viewport?.height ?? window.innerHeight;
+      const vvHeight = Math.min(layoutHeight, viewport?.height ?? layoutHeight);
+      const imeInset = rootInset("--inset-ime");
+      const topInset = rootInset("--inset-top");
+      const imeViewportHeight = imeInset > 0 ? Math.max(0, layoutHeight - imeInset) : 0;
+      const height = Math.max(0, imeViewportHeight > 0 ? Math.min(vvHeight, imeViewportHeight) : vvHeight);
+      const offsetTop = Math.max(0, Math.min(viewport?.offsetTop ?? 0, layoutHeight - height));
+      const bottomOffset = Math.max(0, layoutHeight - (offsetTop + height));
+      const keyboardOpen = imeInset > 0 || layoutHeight - height > 80;
+      const cap = keyboardOpen
+        ? Math.min(Math.max(120, height - topInset - 12), MAX_HEIGHT)
+        : Math.min(height * .68, MAX_HEIGHT);
+      box.classList.toggle("keyboard-open", keyboardOpen);
       box.style.maxWidth = "";
-      box.style.maxHeight = `${Math.max(120, Math.min(height * .68, 520))}px`;
-      box.style.bottom = `${Math.max(0, window.innerHeight - height - (viewport?.offsetTop ?? 0))}px`;
+      box.style.maxHeight = `${Math.max(120, Math.round(cap))}px`;
+      box.style.bottom = `${Math.round(bottomOffset)}px`;
       box.style.top = "auto"; box.style.left = "0"; box.style.transform = "";
       box.classList.toggle("scrolls", box.scrollHeight > box.clientHeight);
+      if (keyboardOpen && this.ask?.engaged && this.root?.activeElement === this.ask.input) {
+        box.scrollTop = box.scrollHeight;
+      }
       this.actions.onPositioned?.(box); return;
     }
     const rect = this.anchor;
@@ -601,6 +787,7 @@ export class Popover {
 
   private render(rect: DOMRect, html: string, wire?: (box: HTMLDivElement) => void, expected?: number): void {
     const box = this.ensure();
+    this.resetSheetDismiss?.();
     this.recognizing = false;
     this.tw.clear();
     this.finishing = null;
@@ -609,6 +796,7 @@ export class Popover {
     this.ask = null;
     this.origin = null;
     box.innerHTML = html;
+    if (this.sheetHandle) box.prepend(this.sheetHandle);
     wire?.(box);
     this.place(rect, expected);
   }
@@ -896,8 +1084,18 @@ export class Popover {
     a.input = input;
     a.send = send;
     a.bar.append(input, send);
+    if (this.actions.presentation === "sheet") {
+      input.addEventListener("focus", () => {
+        this.position();
+        if (this.focusTimer !== null) clearTimeout(this.focusTimer);
+        this.focusTimer = setTimeout(() => { this.focusTimer = null; this.position(); }, 120);
+      });
+    }
     input.focus();
     this.position();
+    if (this.actions.presentation === "sheet" && this.box) {
+      this.box.scrollTop = this.box.scrollHeight;
+    }
   }
 
   /**
@@ -1062,7 +1260,10 @@ export class Popover {
   }
 
   hide(): void {
+    if (this.focusTimer !== null) { clearTimeout(this.focusTimer); this.focusTimer = null; }
     this.sheetCleanup?.(); this.sheetCleanup = null;
+    this.sheetHandle = null;
+    this.resetSheetDismiss = null;
     stopSpeaking();
     this.tw.clear();
     this.finishing = null;
@@ -1103,13 +1304,23 @@ function freeze(host: HTMLElement): DOMRect {
   return host.getBoundingClientRect();
 }
 
+function rootInset(name: string): number {
+  const root = document.documentElement;
+  const inline = parseFloat(root.style?.getPropertyValue(name) ?? "");
+  if (inline > 0) return inline;
+  if (typeof getComputedStyle === "function") {
+    const computed = parseFloat(getComputedStyle(root).getPropertyValue(name));
+    if (computed > 0) return computed;
+  }
+  return 0;
+}
+
 /**
  * 手机上浮层贴屏幕顶时的顶边：让开状态栏和刘海。App 的宿主把它们压在 WebView 上的高度
  * 写在 --inset-top 上（见 app/native.ts）；扩展里没有这个变量，就只留 MARGIN。
  */
 function dockTop(): number {
-  const inset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--inset-top"));
-  return MARGIN + (inset > 0 ? inset : 0);
+  return MARGIN + rootInset("--inset-top");
 }
 
 /**

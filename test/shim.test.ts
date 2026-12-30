@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { IDBFactory } from "fake-indexeddb";
 import type { PortLike } from "../src/features/translation/background.ts";
-import { installChromeShim, memoryBackend } from "../src/app/shim.ts";
+import { idbBackend, installChromeShim, memoryBackend } from "../src/app/shim.ts";
 
 /*
  * chrome.* 垫片。这里不碰 IndexedDB（Node 里没有），用内存后端验证接线：
@@ -159,4 +161,207 @@ test("sendMessage 引发的写入也算在途，flush 等它", async () => {
   void c.runtime.sendMessage({ type: "session:end" });
   await shim.flush();
   assert.deepEqual(await backend.get("written"), { written: true });
+});
+
+async function withFakeIndexedDb(
+  fn: (name: string, factory: IDBFactory, connections: IDBDatabase[]) => Promise<void>,
+): Promise<void> {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const factory = new IDBFactory();
+  const connections: IDBDatabase[] = [];
+  const rawOpen = factory.open.bind(factory);
+  factory.open = (...args: Parameters<IDBFactory["open"]>) => {
+    const req = rawOpen(...args);
+    req.addEventListener("success", () => {
+      connections.push(req.result);
+    });
+    return req;
+  };
+  Object.defineProperty(globalThis, "indexedDB", { value: factory, writable: true, configurable: true });
+  const name = `lectern-shim-test-${randomUUID()}`;
+  try {
+    await fn(name, factory, connections);
+  } finally {
+    for (const db of connections) {
+      try {
+        db.close();
+      } catch {
+        /* 已关闭 */
+      }
+    }
+    if (prev) Object.defineProperty(globalThis, "indexedDB", prev);
+    else delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+  }
+}
+
+test("idbBackend 基本读写、批量查询与空操作短路", async () => {
+  await withFakeIndexedDb(async (name, _factory, connections) => {
+    const store = idbBackend(name);
+    assert.deepEqual(await store.get([]), {});
+    await store.set({});
+    await store.remove([]);
+    assert.equal(connections.length, 0, "空参数不触发无意义的磁盘事务");
+
+    await store.set({ a: 1, b: { nested: "ok" }, c: true });
+    assert.equal(connections.length, 1);
+    assert.deepEqual(await store.get("a"), { a: 1 });
+    assert.deepEqual(await store.get(["b", "missing"]), { b: { nested: "ok" } });
+    assert.deepEqual(await store.get(null), { a: 1, b: { nested: "ok" }, c: true });
+
+    await store.remove(["a", "c"]);
+    assert.deepEqual(await store.get(null), { b: { nested: "ok" } });
+  });
+});
+
+test("idbBackend 首次打开失败（异步 onerror 或同步抛错）会清掉缓存，后续读写可自愈", async () => {
+  await withFakeIndexedDb(async (name, factory) => {
+    const realOpen = factory.open.bind(factory);
+    let phase: "sync-throw" | "async-error" | "ok" = "sync-throw";
+    factory.open = (...args: Parameters<IDBFactory["open"]>) => {
+      if (phase === "sync-throw") throw new Error("IDB temporarily disabled");
+      if (phase === "async-error") {
+        const fakeReq = {
+          error: new DOMException("Disk busy", "UnknownError"),
+          onsuccess: null as ((ev: Event) => unknown) | null,
+          onerror: null as ((ev: Event) => unknown) | null,
+          onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => unknown) | null,
+        };
+        queueMicrotask(() => fakeReq.onerror?.(new Event("error")));
+        return fakeReq as unknown as IDBOpenDBRequest;
+      }
+      return realOpen(...args);
+    };
+
+    const store = idbBackend(name);
+    await assert.rejects(store.get("k"), /IDB temporarily disabled/);
+
+    phase = "async-error";
+    await assert.rejects(store.set({ k: "v" }), /Disk busy/);
+
+    phase = "ok";
+    await store.set({ k: "recovered" });
+    assert.deepEqual(await store.get("k"), { k: "recovered" });
+  });
+});
+
+test("idbBackend 在连接被系统回收（onclose）或升级删除（onversionchange）后自动重连", async () => {
+  await withFakeIndexedDb(async (name, factory, connections) => {
+    const store = idbBackend(name);
+    await store.set({ progress: 42 });
+    assert.equal(connections.length, 1);
+
+    // 单独验证 onclose 本身清掉 opening（不调 first.close()，确保不靠 InvalidStateError 兜底重连）
+    const first = connections[0]!;
+    first.onclose?.(new Event("close"));
+    assert.deepEqual(await store.get("progress"), { progress: 42 });
+    assert.equal(connections.length, 2, "仅凭 onclose 就必须清掉缓存的 opening Promise 并重新打开连接");
+    first.close();
+
+    // 模拟 deleteDatabase 触发 onversionchange：旧连接主动 close，不阻塞删除，随后仍可重新建库写入
+    await new Promise<void>((resolve, reject) => {
+      const del = factory.deleteDatabase(name);
+      del.onsuccess = () => resolve();
+      del.onerror = () => reject(del.error);
+      del.onblocked = () => reject(new Error("onversionchange 未及时关闭连接，导致 deleteDatabase 被阻塞"));
+    });
+
+    await store.set({ fresh: "after-versionchange" });
+    assert.deepEqual(await store.get(null), { fresh: "after-versionchange" });
+    assert.equal(connections.length, 3);
+  });
+});
+
+test("idbBackend 在 onclose 尚未到达但 transaction 已抛 InvalidStateError 时自动重开并重试一次", async () => {
+  await withFakeIndexedDb(async (name, _factory, connections) => {
+    const store = idbBackend(name);
+    await store.set({ saved: "before-silent-close" });
+    assert.equal(connections.length, 1);
+
+    // fake-indexeddb 的 db.close() 不会触发 db.onclose，正好复现 WebView 连接静默失效、transaction 抛 InvalidStateError 的竞态
+    connections[0]!.close();
+
+    assert.deepEqual(await store.get("saved"), { saved: "before-silent-close" });
+    assert.equal(connections.length, 2, "捕获 InvalidStateError 后应自动重开一次并完成读取");
+
+    await store.set({ saved: "updated-after-retry" });
+    assert.deepEqual(await store.get("saved"), { saved: "updated-after-retry" });
+  });
+});
+
+test("idbBackend 对持续的 InvalidStateError 只重试一次，对 DataCloneError 正常中止并保持后续可用", async () => {
+  await withFakeIndexedDb(async (name, factory) => {
+    const store = idbBackend(name);
+    await store.set({ ok: 1 });
+    await assert.rejects(
+      store.set({ bad: () => undefined }),
+      (err: unknown) => err instanceof Error && err.name === "DataCloneError",
+    );
+    assert.deepEqual(await store.get("ok"), { ok: 1 });
+
+    // 若重开后 transaction 仍然抛 InvalidStateError，只重试一次即拒绝，绝不死循环
+    let opens = 0;
+    factory.open = () => {
+      opens++;
+      const fakeDb = {
+        onclose: null,
+        onversionchange: null,
+        close() {},
+        transaction() {
+          throw new DOMException("Connection is closing", "InvalidStateError");
+        },
+      };
+      const req = {
+        result: fakeDb,
+        onsuccess: null as ((ev: Event) => unknown) | null,
+        onerror: null as ((ev: Event) => unknown) | null,
+        onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => unknown) | null,
+      };
+      queueMicrotask(() => req.onsuccess?.(new Event("success")));
+      return req as unknown as IDBOpenDBRequest;
+    };
+
+    const broken = idbBackend(`${name}-broken`);
+    await assert.rejects(broken.get("ok"), (err: unknown) => (err as { name?: string })?.name === "InvalidStateError");
+    assert.equal(opens, 2, "首次打开 + InvalidStateError 重试一次 = 共 2 次打开");
+  });
+});
+
+test("只读查询（articles:list、review:stats、ui:track 等）不阻塞 flush，用户进首页无需等读取完成即可换页操作", async () => {
+  let releaseRead: () => void = () => undefined;
+  let releaseWrite: () => void = () => undefined;
+  const backend = memoryBackend();
+  const { c, shim } = makeChrome({
+    storage: backend,
+    handle: async (msg) => {
+      const type = (msg as { type: string }).type;
+      if (type === "articles:list" || type === "review:stats" || type === "ui:track") {
+        await new Promise<void>((r) => (releaseRead = r));
+        return { articles: [] };
+      }
+      if (type === "session:end") {
+        await new Promise<void>((r) => (releaseWrite = r));
+        await backend.set({ saved: true });
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  const pendingRead = c.runtime.sendMessage({ type: "articles:list" });
+  let flushedDuringRead = false;
+  await shim.flush().then(() => { flushedDuringRead = true; });
+  assert.equal(flushedDuringRead, true, "慢速只读查询在途时 flush 立刻放行，不阻塞导航");
+  releaseRead();
+  await pendingRead;
+
+  const pendingWrite = c.runtime.sendMessage({ type: "session:end" });
+  let flushedDuringWrite = false;
+  const waitWrite = shim.flush().then(() => { flushedDuringWrite = true; });
+  await tick();
+  assert.equal(flushedDuringWrite, false, "真实写入消息（session:end）仍由 flush 严格等待落盘");
+  releaseWrite();
+  await pendingWrite;
+  await waitWrite;
+  assert.equal(flushedDuringWrite, true);
+  assert.deepEqual(await backend.get("saved"), { saved: true });
 });

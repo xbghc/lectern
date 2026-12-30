@@ -15,9 +15,12 @@ export function readerFonts(saved: Record<string, unknown>): { english: EnglishF
   };
 }
 
-/** System Latin fonts can contain CJK glyphs too. Mark Han runs so each language
+/** System Latin fonts can contain CJK glyphs too. Mark Han runs (including adjacent
+ * CJK quotation marks, 2-em dashes, ellipses and interpuncts) so each language
  * really uses its own family, including mixed text in the same paragraph.
  * Keep text and block elements intact for selection, translation and progress. */
+const HAN_RUN = /[\u2018\u201c]*(?:[\p{Script=Han}\u3000-\u303f\uff00-\uffef]+[\u00b7\u2014\u2018-\u201d\u2026]*)+/gu;
+
 export function prepareReaderTypography(root: HTMLElement): void {
   const doc = root.ownerDocument;
   const walker = doc.createTreeWalker(root, 4 /* SHOW_TEXT */);
@@ -25,7 +28,7 @@ export function prepareReaderTypography(root: HTMLElement): void {
   while (walker.nextNode()) nodes.push(walker.currentNode as Text);
   for (const node of nodes) {
     if (node.parentElement?.closest('[data-reader-script],pre,code,kbd,samp,script,style,textarea,svg,math')) continue;
-    const matches = [...node.data.matchAll(/[\p{Script=Han}\u3000-\u303f\uff00-\uffef]+/gu)];
+    const matches = [...node.data.matchAll(HAN_RUN)];
     if (!matches.length) continue;
     const fragment = doc.createDocumentFragment();
     let offset = 0;

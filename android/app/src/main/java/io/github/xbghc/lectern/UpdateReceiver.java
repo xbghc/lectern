@@ -14,6 +14,7 @@ import android.content.pm.PackageInstaller;
 public class UpdateReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent == null) return;
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         String version = intent.getStringExtra(UpdateInstaller.EXTRA_VERSION);
         if (status == PackageInstaller.STATUS_SUCCESS) {

@@ -20,6 +20,18 @@ export function fontSize(value: unknown): number {
   return FONT_SIZES.reduce<number>((nearest, size) => Math.abs(size - value) < Math.abs(nearest - value) ? size : nearest, DEFAULT_SIZE);
 }
 
+export function focusCurrentChapter(dialog: HTMLDialogElement): void {
+  const current = dialog.querySelector<HTMLElement>('.reader-chapter[aria-current="page"]');
+  if (!current) return;
+  const list = dialog.querySelector<HTMLElement>('#chapter-list');
+  if (typeof current.scrollIntoView === 'function') {
+    current.scrollIntoView({ block: 'center', behavior: 'instant' });
+  } else if (list && list.clientHeight > 0) {
+    list.scrollTop = Math.max(0, current.offsetTop - Math.max(0, (list.clientHeight - current.offsetHeight) / 2));
+  }
+  current.focus({ preventScroll: true });
+}
+
 /** Device-local reading preferences and bookmarks never enter the sync protocol. */
 export async function setupReaderControls(options: {
   articleId: string; body: HTMLElement; book: Book | null; chapter: number | null;
@@ -74,7 +86,7 @@ export async function setupReaderControls(options: {
     style.setProperty('--reader-font-size', `${size}px`);
     style.setProperty('--reader-line-height', (1.9 - index * .04).toFixed(2));
     style.setProperty('--reader-margin', `${26 - index}px`);
-    style.setProperty('--reader-paragraph-gap', `${Math.round(size * .55)}px`);
+    style.setProperty('--reader-paragraph-gap', `${Math.round(size * .72)}px`);
     style.colorScheme = theme === 'auto' ? 'light dark' : theme === 'dark' ? 'dark' : 'light';
     doc.body.dataset.readerTheme = theme;
     doc.body.dataset.readerEnglish = english;
@@ -158,7 +170,7 @@ export async function setupReaderControls(options: {
     busy = true; markButton.disabled = true;
     const paragraphs = [...body.querySelectorAll<HTMLElement>('p,h2,h3,li')];
     const index = paragraphs.findIndex(node => node.getBoundingClientRect().bottom > 80);
-    const next: Bookmark | null = mark ? null : { ratio: scrollRatio(window.scrollY, doc.documentElement.scrollHeight, window.innerHeight), savedTs: Date.now(),
+    const next: Bookmark | null = mark ? null : { ratio: scrollRatio(host.scrollY, doc.documentElement.scrollHeight, host.innerHeight), savedTs: Date.now(),
       ...(index >= 0 ? { paragraph: index, offset: paragraphs[index]!.getBoundingClientRect().top } : {}) };
     void (next ? chrome.storage.local.set({ [key]: next }) : chrome.storage.local.remove(key)).then(() => {
       mark = next; paint(); say(mark ? "Reading bookmark added" : "Reading bookmark removed");
@@ -169,8 +181,8 @@ export async function setupReaderControls(options: {
     if (options.closeTools) options.closeTools({ restoreScroll: false });
     else tools.close();
     const paragraph = mark.paragraph === undefined ? null : body.querySelectorAll<HTMLElement>('p,h2,h3,li')[mark.paragraph];
-    if (paragraph && mark.offset !== undefined) window.scrollBy({ top: paragraph.getBoundingClientRect().top - mark.offset, behavior: 'instant' });
-    else window.scrollTo({ top: mark.ratio * Math.max(0, doc.documentElement.scrollHeight - window.innerHeight), behavior: 'instant' });
+    if (paragraph && mark.offset !== undefined) host.scrollBy({ top: paragraph.getBoundingClientRect().top - mark.offset, behavior: 'instant' });
+    else host.scrollTo({ top: mark.ratio * Math.max(0, doc.documentElement.scrollHeight - host.innerHeight), behavior: 'instant' });
   });
   const contents = doc.getElementById('chapter-list')!;
   if (book) {

@@ -1269,3 +1269,146 @@ test('reader sheet dismisses only deliberate outside gestures and keeps internal
     assert.equal(closed, 5, 'Escape closes through the owner for focus restoration');
   } finally { sheet.hide(); g['window'] = previousWindow; }
 });
+
+test('reader sheet drag handle and pull-down-at-top dismiss without breaking internal scroll or selection', () => {
+  const previousWindow = g['window']; g['window'] = dom.window;
+  let closed = 0;
+  const sheet = new Popover({ presentation: 'sheet', onClose: () => { closed++; sheet.hide(); }, onConfirm() {}, onOpenOptions() {}, onAsk() {} });
+  const open = () => {
+    sheet.showResult(RECT, SNIPPET);
+    const root = sheet.hostElement!.shadowRoot!;
+    return {
+      box: root.querySelector<HTMLElement>('.reader-sheet')!,
+      handle: root.querySelector<HTMLElement>('.reader-sheet-handle')!,
+    };
+  };
+  const touch = (target: HTMLElement, type: string, y: number, x = 120) => {
+    const event = new dom.window.Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'touches', { value: type === 'touchend' ? [] : [{ identifier: 0, clientX: x, clientY: y }] });
+    target.dispatchEvent(event);
+  };
+  const pointer = (target: HTMLElement, type: string, x: number, y: number) => {
+    const event = new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+    Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
+    target.dispatchEvent(event);
+  };
+  try {
+    // Desktop anchored popover has no sheet handle.
+    pop.showResult(RECT, SNIPPET);
+    assert.equal(root().querySelector('.reader-sheet-handle'), null);
+
+    // 1. Aborted drag on .reader-sheet-handle (>= 6px, < 32px) resets offset and suppresses synthesized click; fresh tap dismisses.
+    let { box, handle } = open();
+    assert.ok(handle);
+    pointer(handle, 'pointerdown', 180, 400);
+    pointer(handle, 'pointermove', 180, 420);
+    assert.equal(box.style.getPropertyValue('--sheet-drag-y'), '20px');
+    pointer(handle, 'pointerup', 180, 420);
+    assert.equal(box.style.getPropertyValue('--sheet-drag-y'), '');
+    handle.click();
+    assert.equal(closed, 0, 'aborted handle drag must not become a close click');
+    pointer(handle, 'pointerdown', 180, 400);
+    pointer(handle, 'pointerup', 180, 400);
+    handle.click();
+    assert.equal(closed, 1, 'fresh tap on handle closes');
+
+    // 2. Dragging .reader-sheet-handle downward dismisses even when content is scrolled down.
+    ({ box, handle } = open());
+    Object.defineProperty(box, 'scrollTop', { value: 140, writable: true, configurable: true });
+    pointer(handle, 'pointerdown', 180, 400);
+    pointer(handle, 'pointermove', 180, 420);
+    assert.equal(box.style.getPropertyValue('--sheet-drag-y'), '20px');
+    assert.equal(closed, 1);
+    pointer(handle, 'pointermove', 180, 434);
+    assert.equal(closed, 2);
+
+    // 3. Pulling down inside .reader-sheet when scrollTop > 0 does NOT dismiss (scrolls content back up instead).
+    ({ box } = open());
+    Object.defineProperty(box, 'scrollTop', { value: 90, writable: true, configurable: true });
+    touch(box, 'touchstart', 200);
+    touch(box, 'touchmove', 280);
+    touch(box, 'touchend', 280);
+    assert.equal(closed, 2);
+
+    // 4. Pulling down inside .reader-sheet when scrolled to top (scrollTop === 0) dismisses at threshold.
+    Object.defineProperty(box, 'scrollTop', { value: 0, writable: true, configurable: true });
+    touch(box, 'touchstart', 200, 120);
+    touch(box, 'touchmove', 260, 220); // horizontal drag: dx=100 > dy=60 -> does not dismiss
+    touch(box, 'touchend', 260, 220);
+    assert.equal(closed, 2);
+
+    touch(box, 'touchstart', 200, 120);
+    touch(box, 'touchmove', 231, 122);
+    assert.equal(closed, 2, '31px is below dismiss threshold');
+    touch(box, 'touchmove', 233, 122);
+    assert.equal(closed, 3, 'deliberate downward pull at scrollTop=0 dismisses');
+  } finally {
+    sheet.hide();
+    g['window'] = previousWindow;
+  }
+});
+
+test('reader sheet lifts above Android 15+ --inset-ime and visualViewport without double-shrinking during Q&A', async () => {
+  const previousWindow = g['window'];
+  const previousMutationObserver = g['MutationObserver'];
+  g['window'] = dom.window;
+  g['MutationObserver'] = dom.window.MutationObserver;
+  const previousHeight = Object.getOwnPropertyDescriptor(dom.window, 'innerHeight');
+  const previousVV = Object.getOwnPropertyDescriptor(dom.window, 'visualViewport');
+  const sheet = new Popover({ presentation: 'sheet', onClose: () => sheet.hide(), onConfirm() {}, onOpenOptions() {}, onAsk() {} });
+  try {
+    Object.defineProperty(dom.window, 'innerHeight', { value: 844, configurable: true, writable: true });
+    const vv = {
+      height: 844,
+      offsetTop: 0,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    Object.defineProperty(dom.window, 'visualViewport', { value: vv, configurable: true, writable: true });
+    document.documentElement.style.setProperty('--inset-top', '24px');
+    document.documentElement.style.setProperty('--inset-ime', '0px');
+
+    sheet.showResult(RECT, SNIPPET);
+    sheet.enableAsk();
+    const sRoot = sheet.hostElement!.shadowRoot!;
+    const box = sRoot.querySelector<HTMLElement>('.reader-sheet')!;
+    assert.equal(box.style.bottom, '0px');
+    assert.equal(box.classList.contains('keyboard-open'), false);
+
+    sRoot.querySelector<HTMLElement>('[data-act="ask"]')!.click();
+    assert.ok(sRoot.querySelector('.qin'));
+
+    // 1. Android 15+ edge-to-edge reports --inset-ime=320px while visualViewport remains 844px.
+    document.documentElement.style.setProperty('--inset-ime', '320px');
+    await Promise.resolve();
+    assert.equal(box.style.bottom, '320px');
+    assert.equal(box.classList.contains('keyboard-open'), true);
+    assert.equal(box.style.maxHeight, '488px'); // 524 - 24 (topInset) - 12
+
+    // 2. Modern WebView also shrinks and pans visualViewport -> no double-shrinking.
+    vv.height = 524;
+    vv.offsetTop = 120;
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    assert.equal(box.style.bottom, '200px');
+    assert.equal(box.style.maxHeight, '488px');
+    assert.equal(box.classList.contains('keyboard-open'), true);
+
+    // 3. Closing keyboard restores bottom=0px.
+    vv.height = 844;
+    vv.offsetTop = 0;
+    document.documentElement.style.setProperty('--inset-ime', '0px');
+    await Promise.resolve();
+    assert.equal(box.style.bottom, '0px');
+    assert.equal(box.classList.contains('keyboard-open'), false);
+  } finally {
+    sheet.hide();
+    document.documentElement.style.removeProperty('--inset-top');
+    document.documentElement.style.removeProperty('--inset-ime');
+    if (previousHeight) Object.defineProperty(dom.window, 'innerHeight', previousHeight);
+    else Reflect.deleteProperty(dom.window, 'innerHeight');
+    if (previousVV) Object.defineProperty(dom.window, 'visualViewport', previousVV);
+    else Reflect.deleteProperty(dom.window, 'visualViewport');
+    g['MutationObserver'] = previousMutationObserver;
+    g['window'] = previousWindow;
+  }
+});

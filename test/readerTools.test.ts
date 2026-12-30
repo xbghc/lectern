@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { setupReadingTools } from '../src/app/readerTools.ts';
+import { setupArticleSheet, setupReadingTools } from '../src/app/readerTools.ts';
 
 function harness() {
   const dom = new JSDOM(`<!doctype html><body>
@@ -156,4 +156,127 @@ test('an externally initiated handoff keeps the new modal in charge of focus', a
     await Promise.resolve();
     assert.equal(h.doc.activeElement, h.byId('help-close'));
   } finally { h.cleanup(); }
+});
+
+test('article vocabulary sheet traps focus, isolates background, supports handle/header drag-dismiss and Escape', () => {
+  const dom = new JSDOM(`<!doctype html><body>
+    <button id="fallback">Show reading tools</button>
+    <main id="article"><p>Article text <a id="article-link" href="#">link</a></p></main>
+    <dialog id="tools"><button id="words" aria-expanded="false">Article vocabulary</button></dialog>
+    <div id="sheet-backdrop" hidden></div>
+    <section id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1" hidden>
+      <div id="sheet-handle" class="sheet-handle" aria-hidden="true"><span></span></div>
+      <div id="sheet-head" class="sheet-head">
+        <h2 id="sheet-title" tabindex="-1">Words from this article</h2>
+        <button id="sheet-close" type="button">Close</button>
+      </div>
+      <div id="sheet-list"><span id="ph-1" class="ph" role="button" tabindex="0">Read aloud</span></div>
+    </section>
+  </body>`);
+  const doc = dom.window.document, host = dom.window;
+  const byId = <T extends HTMLElement>(id: string): T => doc.getElementById(id) as T;
+  let top = 360, left = 0, closedCalls = 0;
+  Object.defineProperty(host, 'scrollY', { get: () => top });
+  Object.defineProperty(host, 'scrollX', { get: () => left });
+  host.scrollTo = ((options: ScrollToOptions) => { top = options.top ?? top; left = options.left ?? left; }) as typeof host.scrollTo;
+
+  const sheetEl = byId('sheet'), backdrop = byId('sheet-backdrop');
+  const handle = byId('sheet-handle'), header = byId('sheet-head');
+  const closeBtn = byId<HTMLButtonElement>('sheet-close'), heading = byId('sheet-title');
+  const trigger = byId<HTMLButtonElement>('words'), fallback = byId<HTMLButtonElement>('fallback');
+  const article = byId('article'), ph = byId('ph-1');
+
+  const pointer = (element: HTMLElement, type: string, x: number, y: number): Event => {
+    const event = new host.MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+    Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
+    element.dispatchEvent(event);
+    return event;
+  };
+  const click = (element: HTMLElement, x = 20, y = 20): MouseEvent => {
+    const event = new host.MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, clientX: x, clientY: y });
+    element.dispatchEvent(event);
+    return event;
+  };
+
+  const controller = setupArticleSheet({
+    sheet: sheetEl, backdrop, handle, header, closeButton: closeBtn, heading,
+    trigger, fallbackFocus: fallback, inertTargets: [article, fallback],
+    onClose: () => { closedCalls++; },
+  });
+
+  try {
+    controller.open();
+    assert.equal(sheetEl.hidden, false);
+    assert.equal(backdrop.hidden, false);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    assert.equal(article.inert, true);
+    assert.equal(fallback.inert, true);
+    assert.equal(doc.activeElement, heading);
+
+    // Tab cycles strictly within #sheet controls (#sheet-close <-> #ph-1).
+    const tab = (shiftKey = false) => {
+      const ev = new host.KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+      doc.dispatchEvent(ev);
+      return ev;
+    };
+    assert.equal(tab(false).defaultPrevented, true);
+    assert.equal(doc.activeElement, closeBtn);
+    assert.equal(tab(true).defaultPrevented, true);
+    assert.equal(doc.activeElement, ph);
+    assert.equal(tab(false).defaultPrevented, true);
+    assert.equal(doc.activeElement, closeBtn);
+
+    // Escape closes, restores inert, scroll position, and focus.
+    top = 120;
+    const esc = new host.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    doc.dispatchEvent(esc);
+    assert.equal(esc.defaultPrevented, true);
+    assert.equal(sheetEl.hidden, true);
+    assert.equal(backdrop.hidden, true);
+    assert.equal(article.inert, false);
+    assert.equal(fallback.inert, false);
+    assert.equal(host.scrollY, 360);
+    assert.equal(doc.activeElement, fallback);
+    assert.equal(closedCalls, 1);
+
+    // Header downward drag tracks --sheet-drag-y, dismisses at 32px, and consumes click-through.
+    let articleClicks = 0;
+    article.addEventListener('click', () => { articleClicks++; });
+    controller.open();
+    pointer(header, 'pointerdown', 100, 500);
+    pointer(header, 'pointermove', 100, 520);
+    assert.equal(sheetEl.style.getPropertyValue('--sheet-drag-y'), '20px');
+    assert.equal(sheetEl.hidden, false);
+    pointer(header, 'pointermove', 100, 532);
+    assert.equal(sheetEl.hidden, true);
+    assert.equal(sheetEl.style.getPropertyValue('--sheet-drag-y'), '');
+    assert.equal(click(article).defaultPrevented, true);
+    assert.equal(articleClicks, 0);
+
+    // Clicking #sheet-close inside #sheet-head works cleanly without header pointer capture interference.
+    controller.open();
+    pointer(closeBtn, 'pointerdown', 340, 500);
+    pointer(closeBtn, 'pointerup', 340, 500);
+    click(closeBtn, 340, 500);
+    assert.equal(sheetEl.hidden, true);
+
+    // Tapping .sheet-handle and swiping backdrop also dismiss.
+    controller.open();
+    pointer(handle, 'pointerdown', 180, 480);
+    pointer(handle, 'pointerup', 180, 480);
+    click(handle, 180, 480);
+    assert.equal(sheetEl.hidden, true);
+
+    controller.open();
+    const touchStart = new host.Event('touchstart', { bubbles: true });
+    Object.defineProperty(touchStart, 'touches', { value: [{ identifier: 0, clientY: 200 }] });
+    backdrop.dispatchEvent(touchStart);
+    const touchMove = new host.Event('touchmove', { bubbles: true });
+    Object.defineProperty(touchMove, 'touches', { value: [{ identifier: 0, clientY: 235 }] });
+    backdrop.dispatchEvent(touchMove);
+    assert.equal(sheetEl.hidden, true);
+  } finally {
+    controller.dispose();
+    dom.window.close();
+  }
 });

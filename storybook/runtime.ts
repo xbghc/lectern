@@ -7,7 +7,7 @@ import type { Settings } from "../src/types.ts";
 import type { AnyMessage, PageState } from '../src/types.ts';
 import type { SyncStatus } from '../src/sync/engine.ts';
 
-declare global { interface Window { __PREVIEW__: { state: string; tab: string; page: string }; __previewErrors: string[]; __PREVIEW_SEARCH__: string } }
+declare global { interface Window { __PREVIEW__: { state: string; tab: string; page: string; localStorage?: Record<string, string> }; __previewErrors: string[]; __PREVIEW_SEARCH__: string } }
 const options = window.__PREVIEW__;
 window.__PREVIEW_SEARCH__ = options.tab === 'bookReader' ? `?u=${encodeURIComponent(chapterId(BOOK_ID, 0))}&from=books` : `?u=${encodeURIComponent(ARTICLE_URL)}`;
 const seed = fixtures(options.state === 'empty');
@@ -26,7 +26,7 @@ window.__previewErrors = [];
 window.addEventListener('error', event => window.__previewErrors.push(event.message));
 window.addEventListener('unhandledrejection', event => window.__previewErrors.push(String(event.reason)));
 // All persisted data belongs to this frame, including the App update preferences.
-const preferences = new Map<string, string>([['fs:update:auto', 'off']]);
+const preferences = new Map<string, string>([['fs:update:auto', 'off'], ...Object.entries(options.localStorage ?? {})]);
 Object.defineProperty(window, 'localStorage', { value: {
   getItem: (key: string) => preferences.get(key) ?? null,
   setItem: (key: string, value: string) => preferences.set(key, value), removeItem: (key: string) => preferences.delete(key),

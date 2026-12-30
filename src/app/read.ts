@@ -3,8 +3,8 @@ import { Readability } from "@mozilla/readability";
 import type { Article, ReaderFetch, Snippet } from "../types.ts";
 import { go, navigation, readerUrl, shim } from "./boot.ts";
 import { hostHooks, inApp, native, systemBars } from "./native.ts";
-import { setupReaderControls } from "./readerControls.ts";
-import { setupReadingTools } from "./readerTools.ts";
+import { focusCurrentChapter, setupReaderControls } from "./readerControls.ts";
+import { bindSheetHandleDismiss, setupArticleSheet, setupReadingTools } from "./readerTools.ts";
 import { decorateIcons } from "../ui/icons.ts";
 import { bookProgress } from "../books/progress.ts";
 import { startFullscreen, type FullscreenReading } from "./fullscreen.ts";
@@ -15,7 +15,7 @@ import { createPageHost } from "../core/page/host.ts";
 import { readingPlugin } from "../features/reading/page.ts";
 import { translationPlugin } from "../features/translation/page.ts";
 import { formatEstimate } from "../lib/readingTime.ts";
-import { fillMeta } from "../lib/speak.ts";
+import { fillMeta, stopSpeaking } from "../lib/speak.ts";
 import { hostnameOf, normalizeUrl } from "../lib/url.ts";
 import { reasonOf } from "../lib/reason.ts";
 import { decodeWith, hasBom, pickCharset } from "../lib/charset.ts";
@@ -252,6 +252,19 @@ async function loadWords(articleId: string): Promise<Snippet[]> {
   return res?.snippets ?? [];
 }
 
+function makePhoneticAccessible(container: HTMLElement, word: string): void {
+  const ph = container.querySelector<HTMLElement>(".ph");
+  if (!ph) return;
+  ph.setAttribute("role", "button");
+  ph.tabIndex = 0;
+  ph.setAttribute("aria-label", `Read ${word} aloud`);
+  ph.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    ph.click();
+  });
+}
+
 function renderWords(list: Snippet[]): void {
   const box = $("sheet-list");
   const countEl = document.getElementById("sheet-count");
@@ -269,7 +282,10 @@ function renderWords(list: Snippet[]): void {
     const head = el("div", "item-head");
     head.append(el("span", "t", s.text));
     const meta = el("span", "m");
-    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) head.append(meta);
+    if (fillMeta(meta, { phonetic: s.phonetic, pos: s.pos, word: s.text })) {
+      makePhoneticAccessible(meta, s.text);
+      head.append(meta);
+    }
     item.append(head);
     item.append(el("div", "tr", s.translation));
     if (s.context && s.context !== s.text) {
@@ -284,7 +300,10 @@ function renderWords(list: Snippet[]): void {
         const vHead = el("div");
         vHead.append(el("span", "vw", v.word));
         const m = el("span", "vm");
-        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) vHead.append(m);
+        if (fillMeta(m, { phonetic: v.phonetic, pos: v.pos, word: v.word })) {
+          makePhoneticAccessible(m, v.word);
+          vHead.append(m);
+        }
         one.append(vHead, el("div", "vd", v.meaning));
         if (v.note) one.append(el("div", "vn", v.note));
         vocab.append(one);
@@ -305,26 +324,43 @@ async function main(): Promise<void> {
   const tools = $<HTMLDialogElement>("reader-tools");
   const fontDialog = $<HTMLDialogElement>("reader-font-settings");
   const intro = $<HTMLDialogElement>("reader-intro");
+  let closeArticleSheet = (): void => undefined;
   const toolsSheet = setupReadingTools({
     dialog: tools, handle: $<HTMLButtonElement>("reader-tools-close"), heading: $("reader-tools-title"),
     trigger: $<HTMLButtonElement>("reader-more"), fallbackFocus: $("reader-toggle"),
     beforeOpen: () => {
+      closeArticleSheet();
       full?.hide();
       for (const dialog of [contents, intro]) if (dialog.open) dialog.close();
     },
   });
-  window.addEventListener("pagehide", toolsSheet.dispose, { once: true });
+  const fontHandleDismiss = bindSheetHandleDismiss({
+    surfaces: [$("reader-font-close")],
+    tapTargets: [$("reader-font-close")],
+    sheet: fontDialog.querySelector<HTMLElement>(".reader-settings-panel") ?? undefined,
+    isOpen: () => fontDialog.open,
+    onDismiss: () => full?.hide(),
+  });
+  const closeOnBackdrop = (dialog: HTMLDialogElement) => (event: MouseEvent): void => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    if (event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) dialog.close();
+  };
+  contents.addEventListener("click", closeOnBackdrop(contents));
+  intro.addEventListener("click", closeOnBackdrop(intro));
   const showReaderDialog = (dialog: HTMLDialogElement): void => {
+    closeArticleSheet();
     toolsSheet.close();
     full?.hide();
     for (const other of [contents, intro]) if (other !== dialog && other.open) other.close();
     if (!dialog.open) dialog.showModal();
+    if (dialog === contents) focusCurrentChapter(contents);
   };
   $("reader-toc").addEventListener("click", () => showReaderDialog(contents));
   $("reader-more").addEventListener("click", toolsSheet.open);
   $("contents-close").addEventListener("click", () => contents.close());
   contents.addEventListener("close", () => full?.hide());
-  $("reader-font-close").addEventListener("click", () => full?.hide());
   $("reader-intro-done").addEventListener("click", () => intro.close());
   $("reader-gesture-help").addEventListener("click", () => { $("reader-intro-done").textContent = "Continue reading"; showReaderDialog(intro); });
   intro.addEventListener("close", () => {
@@ -347,19 +383,33 @@ async function main(): Promise<void> {
   $("translate-here").addEventListener("click", () => { page?.get("translation")?.translateHere(); renderMeta(url); });
 
   /* 本文生词那张单子的开合。返回键要先问它，所以在 beforeBack 之前就备好。 */
-  const sheet = $("sheet");
-  const backdrop = $("sheet-backdrop");
-  const setSheet = (open: boolean): void => {
-    if (open) {
+  const articleSheet = setupArticleSheet({
+    sheet: $("sheet"),
+    backdrop: $("sheet-backdrop"),
+    handle: $("sheet-handle"),
+    header: $("sheet-head"),
+    closeButton: $<HTMLButtonElement>("sheet-close"),
+    heading: $("sheet-title"),
+    trigger: $<HTMLButtonElement>("words"),
+    fallbackFocus: $("reader-toggle"),
+    inertTargets: [$("article"), $("reader-toggle")],
+    beforeOpen: () => {
       toolsSheet.close();
+      full?.hide();
       for (const dialog of [contents, intro]) if (dialog.open) dialog.close();
-    }
-    sheet.hidden = !open;
-    backdrop.hidden = !open;
-    full?.hide();
-    $(open ? "sheet" : "reader-toggle").focus({ preventScroll: true });
-  };
-  backdrop.addEventListener("click", () => setSheet(false));
+    },
+    onClose: () => {
+      stopSpeaking();
+      full?.hide();
+    },
+  });
+  closeArticleSheet = articleSheet.close;
+  window.addEventListener("pagehide", () => {
+    stopSpeaking();
+    toolsSheet.dispose();
+    fontHandleDismiss.dispose();
+    articleSheet.dispose();
+  }, { once: true });
 
   hostHooks.beforeBack = () => {
     if (cancelRegion()) return true;
@@ -368,8 +418,8 @@ async function main(): Promise<void> {
     if (tools.open) { toolsSheet.close(); return true; }
     if (contents.open) { contents.close(); return true; }
     // 单子开着时先收单子：手机上"返回"关掉的是最上面那一层，不是整个页面
-    if (!sheet.hidden) {
-      setSheet(false);
+    if (articleSheet.isOpen()) {
+      articleSheet.close();
       return true;
     }
     if (full?.shown()) { full.hide(); return true; }
@@ -485,6 +535,11 @@ async function main(): Promise<void> {
   box.append(heading);
   const body = el("div", "body");
   body.innerHTML = sanitizeArticle(cached.html, pageUrl, document, !!cached.archiveManifest || !!cached.book);
+  const remoteImages = !cached.archiveManifest && !cached.book;
+  for (const [index, img] of [...body.querySelectorAll("img")].entries()) {
+    img.decoding = "async";
+    if (remoteImages && index >= 2 && !img.hasAttribute("loading")) img.loading = "lazy";
+  }
   let pageDisposed = false;
   window.addEventListener("pagehide", () => { pageDisposed = true; }, { once: true });
   const attachRelease = (release: () => void): void => {
@@ -519,17 +574,39 @@ async function main(): Promise<void> {
     const current = book;
     const records = await chrome.runtime.sendMessage({ type: "articles:list" }) as { articles?: Article[] };
     bookContext = { book, articleId, records: records.articles ?? [] };
-    const nav = el("div", "chapter-nav");
-    const jump = (to: number, label: string): void => {
-      const btn = el("button", "mini", label);
-      btn.addEventListener("click", () => void go(readerUrl(chapterId(current.id, to)) + (returnPane ? `&from=${returnPane}` : "")));
-      nav.append(btn);
+    const nav = el("nav", "chapter-nav");
+    nav.setAttribute("aria-label", "Chapter navigation");
+    const openAt = (to: number): void => {
+      void go(readerUrl(chapterId(current.id, to)) + (returnPane ? `&from=${returnPane}` : ""));
     };
-    if (chapter.index > 0) jump(chapter.index - 1, "‹ Previous chapter");
-    const toc = el("button", "mini", "Contents");
+    const nextChapter = chapter.index + 1 < current.chapters.length ? current.chapters[chapter.index + 1] : undefined;
+    if (nextChapter) {
+      const nextBtn = el("button", "mini chapter-nav-next");
+      nextBtn.type = "button";
+      const copy = el("span", "chapter-nav-copy");
+      copy.append(el("span", "chapter-nav-kicker", "Next chapter"), el("span", "visually-hidden", " · "), el("span", "chapter-nav-title", nextChapter.title));
+      const arrow = el("span", "chapter-nav-arrow", "›");
+      arrow.setAttribute("aria-hidden", "true");
+      nextBtn.append(copy, arrow);
+      nextBtn.addEventListener("click", () => openAt(nextChapter.index));
+      nav.append(nextBtn);
+    }
+    const secondary = el("div", "chapter-nav-row");
+    if (chapter.index > 0) {
+      const prevChapter = current.chapters[chapter.index - 1];
+      const prevBtn = el("button", "mini chapter-nav-secondary", "‹ Previous chapter");
+      prevBtn.type = "button";
+      if (prevChapter?.title) prevBtn.title = `Previous chapter · ${prevChapter.title}`;
+      prevBtn.addEventListener("click", () => openAt(chapter.index - 1));
+      secondary.append(prevBtn);
+    }
+    const toc = el("button", "mini chapter-nav-secondary", "Contents");
+    toc.type = "button";
+    toc.setAttribute("aria-haspopup", "dialog");
+    toc.setAttribute("aria-controls", "reader-contents");
     toc.addEventListener("click", () => showReaderDialog(contents));
-    nav.append(toc);
-    if (chapter.index + 1 < current.chapters.length) jump(chapter.index + 1, "Next chapter ›");
+    secondary.append(toc);
+    nav.append(secondary);
     box.append(nav);
   }
 
@@ -567,9 +644,9 @@ async function main(): Promise<void> {
       box.textContent = "";
       box.append(el("div", "empty", `Could not load words for this article: ${reasonOf(err)}. Close this panel and open Article vocabulary to retry.`));
     }
-    setSheet(true);
+    articleSheet.open();
+    $("sheet-list").scrollTop = 0;
   });
-  $("sheet-close").addEventListener("click", () => setSheet(false));
   // 书的正文来自本机的文件，没有"重抓"这回事
   $("refetch").hidden = !!chapter;
   $("refetch").addEventListener("click", () => {

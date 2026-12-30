@@ -1,6 +1,7 @@
 package io.github.xbghc.lectern;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.util.AttributeSet;
 import android.webkit.WebView;
 
@@ -15,5 +16,20 @@ public class ReaderWebView extends WebView {
         // The full-screen view must not draw a page-sized native focus highlight.
         // Individual HTML controls retain their accessible CSS focus rings.
         setDefaultFocusHighlightEnabled(false);
+        // Match WebView's base surface to Theme.Lectern / theme.css (--bg) so cold start
+        // and cross-page navigations (index <-> read <-> options <-> chat) never flash white in dark mode.
+        syncSurfaceBackground(getResources().getConfiguration());
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        syncSurfaceBackground(newConfig);
+    }
+
+    private void syncSurfaceBackground(Configuration config) {
+        boolean night = config != null
+                && (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        setBackgroundColor(getContext().getColor(night ? R.color.ink : R.color.paper));
     }
 }

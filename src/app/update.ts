@@ -64,6 +64,16 @@ export function setAutoCheck(on: boolean): void {
   localStorage.setItem(KEY_AUTO, on ? "on" : "off");
 }
 
+export const formatMb = (bytes: number): string => `${(bytes / 1048576).toFixed(1)} MB`;
+
+/** 最近一次检查记住的可升级版本；已经不比当前版本新、或者记录损坏时返回 null。 */
+export function cachedUpdate(): Update | null {
+  try {
+    return readUpdate(JSON.parse(localStorage.getItem(KEY_FOUND) ?? "null"), currentVersion());
+  } catch {
+    return null;
+  }
+}
 /** 用户对这个版本说过「不用了」。下一个版本照常提示。 */
 export function isSkipped(version: string): boolean {
   return localStorage.getItem(KEY_SKIP) === version;
@@ -115,7 +125,7 @@ export async function autoCheck(): Promise<Update | null> {
     if (!canSelfUpdate() || !autoCheckEnabled() || isDebugBuild()) return null;
     const last = Number(localStorage.getItem(KEY_LAST) ?? 0);
     if (Number.isFinite(last) && Date.now() - last < DAY) {
-      const cached = readUpdate(JSON.parse(localStorage.getItem(KEY_FOUND) ?? "null"), currentVersion());
+      const cached = cachedUpdate();
       return cached && !isSkipped(cached.version) ? cached : null;
     }
     localStorage.setItem(KEY_LAST, String(Date.now()));

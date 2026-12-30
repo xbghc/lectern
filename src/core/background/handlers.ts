@@ -62,9 +62,10 @@ export const coreHandlers = {
   // 冷启动要 200–500ms。content script 在 mousedown 时打这一下，
   // 等选完、过完防抖再发翻译请求时 SW 已经醒着了。
   "sw:ping": () => ({ ok: true }),
-  // content script 打不开扩展页，只能请后台代劳
-  "options:open": async () => {
-    await chrome.runtime.openOptionsPage();
+  // content script 打不开扩展页，只能请后台代劳；指定分区时直接定位过去，省得再点开一层
+  "options:open": async (m) => {
+    if (m.section) await chrome.tabs.create({ url: `${chrome.runtime.getURL("options.html")}#${m.section}` });
+    else await chrome.runtime.openOptionsPage();
     return { ok: true };
   },
 } satisfies HandlerMap;

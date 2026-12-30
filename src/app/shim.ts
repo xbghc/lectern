@@ -72,24 +72,73 @@ export function memoryBackend(): KvBackend {
 export function idbBackend(dbName = "lectern", storeName = "kv"): KvBackend {
   let opening: Promise<IDBDatabase> | null = null;
   const open = (): Promise<IDBDatabase> => {
-    opening ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open(dbName, 1);
+    if (opening) return opening;
+    const tracked: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
+      let req: IDBOpenDBRequest;
+      try {
+        req = indexedDB.open(dbName, 1);
+      } catch (err) {
+        reject(err);
+        return;
+      }
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        const drop = (): void => {
+          if (opening === tracked) opening = null;
+        };
+        db.onclose = drop;
+        db.onversionchange = () => {
+          drop();
+          db.close();
+        };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error ?? new Error("Could not open IndexedDB"));
+    }).catch((err: unknown) => {
+      if (opening === tracked) opening = null;
+      throw err;
     });
-    return opening;
+    opening = tracked;
+    return tracked;
+  };
+  const openTx = async (mode: IDBTransactionMode): Promise<IDBTransaction> => {
+    const current = open();
+    const db = await current;
+    try {
+      return db.transaction(storeName, mode);
+    } catch (err) {
+      if ((err as { name?: unknown } | null)?.name !== "InvalidStateError") throw err;
+      if (opening === current) opening = null;
+      try {
+        db.close();
+      } catch {
+        /* 连接已经关了 */
+      }
+      const fresh = await open();
+      return fresh.transaction(storeName, mode);
+    }
   };
   const run = async <T>(mode: IDBTransactionMode, body: (store: IDBObjectStore) => T): Promise<T> => {
-    const db = await open();
+    const tx = await openTx(mode);
     return new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(storeName, mode);
-      const out = body(tx.objectStore(storeName));
+      let out: T;
+      let syncErr: unknown;
       tx.oncomplete = () => resolve(out);
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
-      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+      tx.onerror = () => reject(syncErr ?? tx.error ?? new Error("IndexedDB transaction failed"));
+      tx.onabort = () => reject(syncErr ?? tx.error ?? new Error("IndexedDB transaction aborted"));
+      try {
+        out = body(tx.objectStore(storeName));
+      } catch (err) {
+        syncErr = err;
+        try {
+          tx.abort();
+        } catch {
+          reject(err);
+        }
+      }
     });
   };
   const one = (keys: string | string[]): string[] => (Array.isArray(keys) ? keys : [keys]);
@@ -108,8 +157,10 @@ export function idbBackend(dbName = "lectern", storeName = "kv"): KvBackend {
         ks.forEach((k, i) => (out[String(k)] = vs[i]));
         return out;
       }
+      const list = one(keys);
+      if (list.length === 0) return out;
       await run("readonly", (s) => {
-        for (const k of one(keys)) {
+        for (const k of list) {
           const r = s.get(k);
           r.onsuccess = () => {
             if (r.result !== undefined) out[k] = r.result;
@@ -119,13 +170,17 @@ export function idbBackend(dbName = "lectern", storeName = "kv"): KvBackend {
       return out;
     },
     async set(items) {
+      const entries = Object.entries(items);
+      if (entries.length === 0) return;
       await run("readwrite", (s) => {
-        for (const [k, v] of Object.entries(items)) s.put(v, k);
+        for (const [k, v] of entries) s.put(v, k);
       });
     },
     async remove(keys) {
+      const list = one(keys);
+      if (list.length === 0) return;
       await run("readwrite", (s) => {
-        for (const k of one(keys)) s.delete(k);
+        for (const k of list) s.delete(k);
       });
     },
   };
@@ -221,6 +276,31 @@ const URL_ALIAS: Record<string, string> = { "dashboard.html": "index.html" };
 /** 消息的发送方：App 里只有一个"标签页"。session:start 等消息要求有 tab id。 */
 const SENDER: Sender = { tab: { id: 1, windowId: 1 } };
 
+/**
+ * 只读查询与轻量遥测：不产生需要拦截换页（`shim.flush()`）的关键业务写入。
+ * 若把这些消息也塞进 `pending`，用户刚打开首页还没等列表/统计查完就点设置或文章时，
+ * `go()` 会卡在 `await shim.flush()` 上，造成「必须等首页加载完才能操作」的阻塞感。
+ * 任何真正落库的写操作仍由 `storage.local.set/remove` 与非只读消息双重追踪保护。
+ */
+const NON_BLOCKING_MESSAGES = new Set([
+  "articles:list",
+  "article:sessions",
+  "article:review-state",
+  "snippets:list",
+  "review:due",
+  "review:stats",
+  "stats:overview",
+  "stats:activity",
+  "settings:get",
+  "llm:get",
+  "llm:usage",
+  "llm:log",
+  "sync:get",
+  "sync:material",
+  "sw:ping",
+  "ui:track",
+]);
+
 export function installChromeShim(opts: ShimOptions): ChromeShim {
   const changeListeners = new Set<ChangeListener>();
   const pending = new Set<Promise<unknown>>();
@@ -282,16 +362,19 @@ export function installChromeShim(opts: ShimOptions): ChromeShim {
     runtime: {
       id: "lectern-app",
       lastError: undefined,
-      sendMessage: (msg: unknown): Promise<unknown> =>
-        track(
-          Promise.resolve()
-            .then(() => opts.handle(msg, SENDER))
-            .catch((err: unknown) => {
-              // 和 background/index.ts 一样：写入失败（多半是配额）不能无声无息
-              console.warn("[lectern] Message handler failed", msg, err);
-              return { ok: false, error: String(err) };
-            }),
-        ),
+      sendMessage: (msg: unknown): Promise<unknown> => {
+        const type = typeof (msg as { type?: unknown } | null)?.type === "string"
+          ? (msg as { type: string }).type
+          : "";
+        const call = Promise.resolve()
+          .then(() => opts.handle(msg, SENDER))
+          .catch((err: unknown) => {
+            // 和 background/index.ts 一样：写入失败（多半是配额）不能无声无息
+            console.warn("[lectern] Message handler failed", msg, err);
+            return { ok: false, error: String(err) };
+          });
+        return NON_BLOCKING_MESSAGES.has(type) ? call : track(call);
+      },
       connect: (info?: { name?: string }): chrome.runtime.Port => {
         const name = info?.name ?? "";
         const { client, server } = makePorts(name);
@@ -335,7 +418,7 @@ export function installChromeShim(opts: ShimOptions): ChromeShim {
   return {
     async flush() {
       // 写入可能触发新的写入（commitSession 里的连锁），多等几轮直到没有在途的
-      for (let i = 0; i < 5 && pending.size > 0; i++) await Promise.allSettled([...pending]);
+      for (let i = 0; i < 16 && pending.size > 0; i++) await Promise.allSettled([...pending]);
     },
   };
 }

@@ -132,6 +132,14 @@ function startTranslation(ctx: PageContext, opts: TranslationOptions, wantedInit
       if (stopped) return;
       paused = !enabled;
       if (enabled && !auto()) wanted = true;
+      if (enabled && settings && !settings.translateEnabled) {
+        void chrome.storage.local.get("settings").then((got) => {
+          if (stopped) return;
+          settings = read(got["settings"]);
+          sync();
+          ctx.changed();
+        }, () => undefined);
+      }
       sync();
       ctx.changed();
     },
@@ -259,7 +267,7 @@ function makeTranslator(articleId: string, url: string, title: () => string, set
     translate: streamTranslate,
     ask: streamAsk,
     warm: () => send({ type: "sw:ping" }),
-    openOptions: () => void chrome.runtime.sendMessage({ type: "options:open" }),
+    openOptions: () => void chrome.runtime.sendMessage({ type: "options:open", section: "model" }),
   });
 }
 

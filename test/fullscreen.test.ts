@@ -172,3 +172,23 @@ test("设置面板保持排版调整后的打开状态，遮罩和取消键都�
     assert.equal(full.shown(), false);
   } finally { full.stop(); panel.remove(); }
 });
+
+test("非 dialog 模态层（如本文生词 #sheet）打开期间，点留白或按 Escape 不切换顶栏", () => {
+  const doc = body.ownerDocument;
+  const sheet = doc.createElement("section");
+  sheet.setAttribute("role", "dialog");
+  sheet.hidden = false;
+  body.append(sheet);
+  try {
+    click(article);
+    assert.equal(hidden(), true, "生词浮层打开时点留白不调出顶栏");
+    full.reveal();
+    body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(hidden(), false, "Escape 交给顶层模态层处理，不直接跳关顶栏");
+    sheet.hidden = true;
+    body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(hidden(), true);
+  } finally {
+    sheet.remove();
+  }
+});

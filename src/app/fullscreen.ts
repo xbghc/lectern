@@ -63,10 +63,12 @@ export function startFullscreen(options: FullscreenOptions): FullscreenReading {
     if (shown && !panel?.open && Math.abs(host.scrollY - origin) >= HIDE_AT) apply(false);
   };
   const onToggle = (): void => apply(!shown);
+  const hasOpenModal = (): boolean => doc.querySelector('dialog[open], [role="dialog"]:not(dialog):not([hidden])') !== null;
+
   const onMarginClick = (event: MouseEvent): void => {
     if (panel && event.target === panel) { apply(false); return; }
     if (event.defaultPrevented || body.ownerDocument.getSelection()?.isCollapsed === false) return;
-    if (doc.querySelector('dialog[open]')) return;
+    if (hasOpenModal()) return;
     // 只认容器自身的留白，不认段落内部的行间、文字、图片、链接或翻译浮层。
     const target = event.composedPath()[0];
     if (target === article || target === body || target === doc.documentElement) onToggle();
@@ -74,7 +76,7 @@ export function startFullscreen(options: FullscreenOptions): FullscreenReading {
   const onPanelClose = (): void => { if (!panel?.open) apply(false); };
   const onPanelCancel = (event: Event): void => { event.preventDefault(); apply(false); };
   const onKey = (event: KeyboardEvent): void => {
-    if (event.key === "Escape" && !event.defaultPrevented && shown && !doc.querySelector('dialog[open]')) apply(false);
+    if (event.key === "Escape" && !event.defaultPrevented && shown && !hasOpenModal()) apply(false);
   };
 
   body.classList.add("immersive");

@@ -1,9 +1,9 @@
 import { quantity } from "../ui/text.ts";
 import "./boot.ts";
 import "../dashboard/index.ts";
-import { go, readerUrl } from "./boot.ts";
+import { readerUrl } from "./boot.ts";
 import { reasonOf } from "../lib/reason.ts";
-import { autoUpdate, skipVersion } from "./update.ts";
+import { autoUpdate, downloadAndInstall, formatMb, skipVersion } from "./update.ts";
 import { hostHooks, native } from "./native.ts";
 import { localStorage } from "../sync/storage.ts";
 import { ARCHIVES_KEY, type ArchiveManifest } from "../archive/types.ts";
@@ -50,10 +50,18 @@ async function renderSavedArticles(): Promise<void> {
   const data = await localStorage().get(ARCHIVES_KEY);
   const archives = Object.values((data[ARCHIVES_KEY] ?? {}) as Record<string, ArchiveManifest>)
     .sort((a, b) => b.createdTs - a.createdTs);
+  const availabilities = await Promise.all(
+    archives.map(archive => cachedBlob(archive.htmlHash).then(Boolean, () => false)),
+  );
+  if (typeof document === "undefined" || !document?.body || turn !== archiveRender) return;
   const fragment = document.createDocumentFragment();
-  for (const archive of archives) {
+  for (let idx = 0; idx < archives.length; idx++) {
+    const archive = archives[idx]!;
+    const available = availabilities[idx]!;
     const item = document.createElement("div");
     item.className = "card";
+    const row = document.createElement("div");
+    row.className = "row1";
     const title = document.createElement("div");
     title.className = "title";
     const link = document.createElement("a");
@@ -62,10 +70,8 @@ async function renderSavedArticles(): Promise<void> {
     title.append(link);
     const meta = document.createElement("p");
     meta.className = "muted small";
-    const available = await cachedBlob(archive.htmlHash).then(Boolean, () => false);
     meta.textContent = `${hostnameOf(archive.url)} · ${available ? "Text downloaded" : "Open to download text and images"}`;
     if (archive.missingResources?.length) meta.textContent += ` · ${archive.missingResources.length} resources were not saved`;
-    item.append(title, meta);
     const remove = iconButton("trash", `Delete “${archive.title || archive.url}”`);
     remove.addEventListener("click", () => {
       if (!confirm(`Delete “${archive.title || archive.url}” with its archive, reading history and review? Vocabulary and word cards will be kept. Deletion syncs to other devices.`)) return;
@@ -84,7 +90,8 @@ async function renderSavedArticles(): Promise<void> {
     problem.className = "card-error small";
     problem.setAttribute("role", "status");
     problem.hidden = true;
-    item.append(remove, problem);
+    row.append(title, remove);
+    item.append(row, meta, problem);
     fragment.append(item);
   }
   if (turn !== archiveRender) return;
@@ -115,7 +122,8 @@ function stripHomeParams(...names: string[]): void {
 hostHooks.beforeBack = () => {
   const openDialog = document.querySelector<HTMLDialogElement>("dialog[open]");
   if (openDialog) {
-    openDialog.close();
+    if (typeof openDialog.close === "function") openDialog.close();
+    else openDialog.removeAttribute("open");
     return true;
   }
   const pane = document.body.dataset.pane;
@@ -131,15 +139,32 @@ hostHooks.beforeBack = () => {
     document.querySelector<HTMLElement>('.tab[data-tab="articles"]')?.click();
     return true;
   }
+  const openMenu = document.querySelector<HTMLDetailsElement>(".article-menu[open]");
+  if (openMenu) {
+    openMenu.open = false;
+    return true;
+  }
+  if ($<HTMLButtonElement>("manage-articles")?.getAttribute("aria-pressed") === "true") {
+    $("manage-articles").click();
+    return true;
+  }
   return false;
 };
 
+const addUrlInput = $<HTMLInputElement>("add-url");
+addUrlInput.addEventListener("input", () => {
+  hint.hidden = true;
+  addUrlInput.removeAttribute("aria-invalid");
+});
+
 $("add").addEventListener("submit", (e) => {
   e.preventDefault();
-  const url = pickUrl($<HTMLInputElement>("add-url").value);
+  const url = pickUrl(addUrlInput.value);
   if (!url) {
     hint.hidden = false;
     hint.textContent = "Enter a valid URL starting with http:// or https://.";
+    addUrlInput.setAttribute("aria-invalid", "true");
+    addUrlInput.focus();
     return;
   }
   location.href = readerUrl(url) + "&from=articles";
@@ -153,7 +178,10 @@ if (shared) {
     stripHomeParams("share");
     hint.hidden = false;
     hint.textContent = "The shared content does not contain a URL.";
-    $<HTMLDialogElement>("article-dialog").showModal();
+    const dialog = $<HTMLDialogElement>("article-dialog");
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    addUrlInput.focus();
   }
 }
 
@@ -170,20 +198,29 @@ const bookList = $("book-list");
 /** 封面的临时地址，重画前逐个回收。 */
 let coverUrls: string[] = [];
 let openBookId = new URLSearchParams(location.search).get("book") ?? "";
-if (openBookId) $("show-books").click();
+const openTocs = new Set<string>(openBookId ? [openBookId] : []);
+let pendingScrollBookId = openBookId;
+if (openBookId) {
+  stripHomeParams("book");
+  $("show-books").click();
+}
 let importing = false;
 
 const say = (text: string): void => { bookStatus.textContent = text; };
 
-function chapterRow(book: Book, index: number, title: string, words: number, done: boolean): HTMLElement {
+function chapterRow(book: Book, index: number, title: string, words: number, done: boolean, current: boolean, record?: Article): HTMLElement {
   const item = document.createElement("div");
   item.className = "card chapter-row";
   const link = document.createElement("a");
   link.href = readerUrl(chapterId(book.id, index)) + "&from=books";
   link.textContent = `${index + 1}. ${title}`;
+  if (current) link.setAttribute("aria-current", "location");
   const meta = document.createElement("span");
   meta.className = "muted small";
-  meta.textContent = `${quantity(words, "word")}${done ? " · Finished" : ""}`;
+  const partialPct = !done && record && record.trackedWords > 0 && record.wordsRead > 0
+    ? Math.round(Math.min(1, record.wordsRead / record.trackedWords) * 100)
+    : 0;
+  meta.textContent = `${quantity(words, "word")}${done ? " · Finished" : partialPct > 0 ? ` · ${partialPct}%` : current ? " · Current" : ""}`;
   item.append(link, meta);
   return item;
 }
@@ -193,25 +230,33 @@ function chapterRow(book: Book, index: number, title: string, words: number, don
  * 以前两轮共用一个数组，后一轮一上来就把前一轮刚建的地址作废了，前一轮要是后画完，封面全是破图。
  */
 let bookRender = 0;
+let booksPainted = false;
 async function renderBooks(): Promise<void> {
   const turn = ++bookRender;
   const urls: string[] = [];
-  const books = await listBooks();
-  const res = (await chrome.runtime.sendMessage({ type: "articles:list" })) as { articles?: Article[] };
+  const [books, res] = await Promise.all([
+    listBooks(),
+    chrome.runtime.sendMessage({ type: "articles:list" }) as Promise<{ articles?: Article[] }>,
+  ]);
+  const covers = await Promise.all(books.map(b => coverUrl(b)));
+  if (typeof document === "undefined" || !document?.body || turn !== bookRender) return;
   const finished = new Set((res.articles ?? []).filter(a => a.finished).map(a => a.id));
   const records = new Map((res.articles ?? []).map(a => [a.id, a]));
 
   const fragment = document.createDocumentFragment();
-  for (const book of books) {
+  for (let bIdx = 0; bIdx < books.length; bIdx++) {
+    const book = books[bIdx]!;
     const done = new Set(book.chapters.filter(c => finished.has(chapterId(book.id, c.index))).map(c => c.index));
     const card = document.createElement("div");
     card.className = "card book-card";
+    card.dataset.bookId = book.id;
 
     const row = document.createElement("div");
     row.className = "row1";
-    const cover = await coverUrl(book);
+    const cover = covers[bIdx];
     if (cover) urls.push(cover);
-    const target = chapterId(book.id, resumeChapter(book, res.articles ?? []));
+    const resumeIdx = resumeChapter(book, res.articles ?? []);
+    const target = chapterId(book.id, resumeIdx);
     const progress = bookProgress(book, res.articles ?? []);
     const coverNode = (): HTMLElement => {
       const box = document.createElement("div"); box.className = "shelf-cover";
@@ -244,13 +289,22 @@ async function renderBooks(): Promise<void> {
     progressRow.append(bar, progressText);
     info.append(progressRow);
 
-    const sub = document.createElement("div");
-    sub.className = "sub";
     const words = book.chapters.reduce((n, c) => n + c.words, 0);
     // 读了多久、读了多少，从每一节的记录现算，书本身不存进度
     const tracked = book.chapters.flatMap(c => records.get(chapterId(book.id, c.index)) ?? []);
     const read = tracked.reduce((n, a) => n + a.wordsRead, 0);
     const ms = tracked.reduce((n, a) => n + a.totalMs, 0);
+    const briefMeta = document.createElement("p");
+    briefMeta.className = "book-brief-meta";
+    briefMeta.textContent = [
+      quantity(book.chapters.length, "chapter"),
+      `${words.toLocaleString("en-US")} words`,
+      ms > 0 ? formatDuration(ms) : "Not started",
+    ].join(" · ");
+    info.append(briefMeta);
+
+    const sub = document.createElement("div");
+    sub.className = "sub";
     for (const part of [`${quantity(book.chapters.length, "chapter")}`, `${words.toLocaleString("en-US")} words`,
       ms > 0 ? `Read ${read.toLocaleString("en-US")} words · ${formatDuration(ms)}` : "Not read yet",
       book.missingResources > 0 ? `${book.missingResources} images were not saved` : ""]) {
@@ -269,18 +323,23 @@ async function renderBooks(): Promise<void> {
     const fill = (): void => {
       if (chapters.childElementCount > 0) return;
       const list = document.createDocumentFragment();
-      for (const c of book.chapters) list.append(chapterRow(book, c.index, c.title, c.words, done.has(c.index)));
+      for (const c of book.chapters) {
+        list.append(chapterRow(book, c.index, c.title, c.words, done.has(c.index), c.index === resumeIdx, records.get(chapterId(book.id, c.index))));
+      }
       chapters.append(list);
     };
-    toc.addEventListener("toggle", () => { if (toc.open) fill(); });
-    if (book.id === openBookId) { toc.open = true; fill(); }
+    toc.addEventListener("toggle", () => {
+      if (toc.open) { openTocs.add(book.id); fill(); }
+      else openTocs.delete(book.id);
+    });
+    if (openTocs.has(book.id)) { toc.open = true; fill(); }
 
     const remove = iconButton("trash", `Delete “${book.title}”`, "icon-btn book-delete");
     remove.addEventListener("click", () => {
       if (!confirm(`Delete “${book.title}”? Its text, images and chapter reading records will be removed. Vocabulary and word cards will be kept.`)) return;
       remove.disabled = true;
       void deleteBook(book.id)
-        .then(() => renderBooks())
+        .then(() => { openTocs.delete(book.id); return renderBooks(); })
         .catch((err: unknown) => {
           // Keep failures next to the book that could not be deleted.
           remove.disabled = false;
@@ -299,11 +358,19 @@ async function renderBooks(): Promise<void> {
     fragment.append(card);
   }
   if (turn !== bookRender) { for (const url of urls) URL.revokeObjectURL(url); return; }
+  booksPainted = true;
   bookList.replaceChildren(fragment);
   for (const url of coverUrls) URL.revokeObjectURL(url);
   coverUrls = urls;
   bookSection.hidden = books.length === 0;
   $("book-empty").hidden = books.length > 0;
+  if (pendingScrollBookId && !$("pane-books").hidden) {
+    const targetCard = [...bookList.querySelectorAll<HTMLElement>(".book-card")].find(c => c.dataset.bookId === pendingScrollBookId);
+    if (targetCard) {
+      targetCard.scrollIntoView?.({ block: "nearest" });
+      pendingScrollBookId = "";
+    }
+  }
 }
 
 /**
@@ -344,6 +411,8 @@ async function importBook(uri?: string): Promise<void> {
       );
       const book = imported === existing ? existing : await saveBook(imported);
       openBookId = book.id;
+      openTocs.add(book.id);
+      pendingScrollBookId = book.id;
       await renderBooks();
       say(existing ? !hasCover && book.coverHash ? `Cover restored for “${book.title}”` : `“${book.title}” is already on your bookshelf` : `“${book.title}” imported: ${quantity(book.chapters.length, "chapter")}`);
     } finally {
@@ -365,8 +434,21 @@ if (canOpenBooks()) {
   $("book-open-hint").hidden = true;
   $("import-book-empty").addEventListener("click", () => void importBook());
 }
-void renderBooks();
-window.addEventListener("focus-sync-updated", () => { void renderBooks(); });
+const ensureBooksRendered = (): void => {
+  if (!booksPainted) void renderBooks();
+};
+$("show-books")?.addEventListener("click", ensureBooksRendered);
+window.addEventListener("hashchange", () => {
+  if (!$("pane-books").hidden) ensureBooksRendered();
+});
+if (!$("pane-books").hidden || openBookId) {
+  void renderBooks();
+} else {
+  setTimeout(ensureBooksRendered, 240);
+}
+window.addEventListener("focus-sync-updated", () => {
+  if (!$("pane-books").hidden || booksPainted) void renderBooks();
+});
 
 // 从文件管理器里点开一个 EPUB：宿主把 content:// 地址放在 ?epub= 里送过来
 const sharedBook = new URLSearchParams(location.search).get("epub");
@@ -383,7 +465,7 @@ if (sharedBook) {
  * 横幅有三种说法，对应三种处境：
  * - 下好了、会自己装：说一声就够了，给一个「现在就装」；
  * - 下好了、但得人点（系统太老、没授权过、系统拒绝过静默）：给「安装」；
- * - 没下（设置里关了、在计费网络上、老宿主）：老样子，「去更新」。
+ * - 没下（设置里关了、在计费网络上、老宿主）：点「更新」当场下载并调起安装，不必绕去设置页再点一次。
  */
 void (async () => {
   const step = await autoUpdate();
@@ -392,27 +474,46 @@ void (async () => {
   const bar = document.createElement("div");
   bar.className = "update-bar";
   const text = document.createElement("span");
-  const act = document.createElement("a");
-  act.href = "options.html#update";
-  if (step.do === "ready") {
-    text.textContent = step.silent ? `New version ${version} downloaded; it will install after you leave the app` : `New version ${version} downloaded`;
-    act.textContent = step.silent ? "Install now" : "Install";
-    act.addEventListener("click", (e) => {
-      e.preventDefault();
-      native()?.updateInstall?.();
-    });
-  } else {
-    text.textContent = `New version available: ${version}`;
-    act.textContent = "Update";
-    act.addEventListener("click", (e) => {
-      e.preventDefault();
-      void go("options.html#update");
-    });
-  }
+  const act = document.createElement("button");
+  act.type = "button";
+  act.className = "mini primary";
   const no = document.createElement("button");
   no.type = "button";
   no.className = "mini";
   no.textContent = "Dismiss";
+  if (step.do === "ready") {
+    text.textContent = step.silent ? `New version ${version} downloaded; it will install after you leave the app` : `New version ${version} downloaded`;
+    act.textContent = step.silent ? "Install now" : "Install";
+    act.addEventListener("click", () => {
+      native()?.updateInstall?.();
+    });
+  } else {
+    const { update } = step;
+    text.textContent = `New version available: ${version}`;
+    act.textContent = "Update";
+    act.addEventListener("click", () => {
+      void (async () => {
+        act.disabled = true;
+        no.disabled = true;
+        text.textContent = `Downloading ${version}…`;
+        try {
+          await downloadAndInstall(update, (received, total) => {
+            text.textContent = total
+              ? `Downloading ${version} (${formatMb(received)} / ${formatMb(total)})…`
+              : `Downloading ${version} (${formatMb(received)})…`;
+          });
+          text.textContent = `New version ${version} downloaded. Follow Android's prompts to install.`;
+          act.textContent = "Install";
+        } catch (err) {
+          text.textContent = `Update failed: ${reasonOf(err)}`;
+          act.textContent = "Retry";
+        } finally {
+          act.disabled = false;
+          no.disabled = false;
+        }
+      })();
+    });
+  }
   no.addEventListener("click", () => {
     // 只跳过这一个版本；下一个照常提示。已经武装的也一并撤销——「不用了」说的就是别装
     skipVersion(version);

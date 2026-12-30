@@ -15,7 +15,7 @@ import { minutes, sessionTimeline, weekChart, time, duration as formatDuration }
 const ask = <T,>(message: unknown): Promise<T> => chrome.runtime.sendMessage(message) as Promise<T>;
 const $ = (id: string): HTMLElement => document.getElementById(id)!;
 let disposed = false;
-window.addEventListener('pagehide', () => { disposed = true; homeRequest++; });
+if (typeof window !== 'undefined') window.addEventListener('pagehide', () => { disposed = true; homeRequest++; });
 const action = (label: string, run: () => void, className = 'primary', event?: UiEvent): HTMLButtonElement => {
   const b = el('button', { type: 'button', class: className }, [label, icon('arrow')]); b.addEventListener('click', run); if (event) b.dataset.track = event; return b;
 };
@@ -29,14 +29,35 @@ export async function renderReadingHome(articles: Article[], speed: SpeedSummary
   if (document.body.classList.contains('app')) {
     const target = readingResume(articles, books);
     document.body.dataset.resumeArticle = target?.articleId ?? '';
-    const root = $('continue-reading');
+    const root = document.getElementById('continue-reading');
+    if (!root) return;
     if (!target) { root.replaceChildren(); return; }
-    root.replaceChildren(el('section', { class: 'phone-continue' }, [
-      el('h2', { title: target.title }, [target.title]),
-      el('div', { class: 'phone-continue-action' }, [
-        el('a', { class: 'phone-continue-button', href: `read.html?u=${encodeURIComponent(target.articleId)}&from=articles`, 'data-track': 'articles.open' }, ["continue"]),
-        el('span', { class: 'phone-continue-progress', role: 'progressbar', 'aria-label': 'Reading progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(target.progress) }, [el('i', { style: `width:${target.progress}%` })]),
+    const matched = articles.find(a => a.id === target.articleId);
+    const left = matched && !parseChapterId(matched.id) ? estimateArticle(matched, speed) : null;
+    const metaParts = [target.source, `${target.progress}%`];
+    if (left && left.words > 0) metaParts.push(`${formatEstimate(left.ms)} left`);
+    root.replaceChildren(el('section', { class: 'phone-continue', 'aria-label': 'Continue reading' }, [
+      el('div', { class: 'phone-continue-top' }, [
+        el('span', { class: 'phone-continue-kicker' }, ['Continue reading']),
+        el('a', {
+          class: 'phone-continue-button',
+          href: `read.html?u=${encodeURIComponent(target.articleId)}&from=articles`,
+          'aria-label': `Continue reading “${target.title}” (${target.progress}%)`,
+          'data-track': 'articles.open',
+        }, ["continue"]),
       ]),
+      el('div', { class: 'phone-continue-body' }, [
+        el('h2', { title: target.title }, [target.title]),
+        el('p', { class: 'phone-continue-meta' }, [metaParts.join(' · ')]),
+      ]),
+      el('span', {
+        class: 'phone-continue-progress',
+        role: 'progressbar',
+        'aria-label': `Reading progress: ${target.progress}%`,
+        'aria-valuemin': '0',
+        'aria-valuemax': '100',
+        'aria-valuenow': String(target.progress),
+      }, [el('i', { style: `width:${target.progress}%` })]),
     ]));
     return;
   }
@@ -119,7 +140,7 @@ export async function renderStatistics(root: HTMLElement): Promise<void> {
       if (!row.open || row.childElementCount > 1) return;
       const body = el('div', { class: 'session-list' }, ["Loading…"]); row.append(body);
       const load = (): void => { void ask<{ sessions: ActivitySession[] }>({ type: 'article:sessions', articleId: article.id }).then(data => {
-        body.replaceChildren(...data.sessions.map(s => el('div', {}, [el('span', {}, [`${new Date(s.startTs).toLocaleDateString('zh-CN')} ${time(s.startTs)}–${time(s.endTs)}`]), el('strong', {}, [formatDuration(s.endTs - s.startTs)])])));
+        body.replaceChildren(...data.sessions.map(s => el('div', {}, [el('span', {}, [`${new Date(s.startTs).toLocaleDateString('en-US')} ${time(s.startTs)}–${time(s.endTs)}`]), el('strong', {}, [formatDuration(s.endTs - s.startTs)])])));
       }).catch(() => { body.replaceChildren(action("Could not load. Retry", load, 'text-btn')); }); }; load();
     });
     history.append(row);

@@ -126,8 +126,12 @@ export const hostHooks: Pick<HostCallbacks, "visibility" | "beforeBack"> = {
  * 阅读器听到「看不见了」当场结算，结算的写入落盘时引擎得已经知道。
  */
 const visibilityListeners: Array<(visible: boolean) => void> = [];
-export function onHostVisibility(fn: (visible: boolean) => void): void {
+export function onHostVisibility(fn: (visible: boolean) => void): () => void {
   visibilityListeners.push(fn);
+  return () => {
+    const at = visibilityListeners.indexOf(fn);
+    if (at >= 0) visibilityListeners.splice(at, 1);
+  };
 }
 
 interface Inflight {
@@ -199,6 +203,8 @@ export async function recognizeNative(png: string): Promise<OcrLine[]> {
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
+  const u8 = Uint8Array as unknown as { fromBase64?: (value: string) => Uint8Array };
+  if (typeof u8.fromBase64 === "function") return u8.fromBase64(b64);
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -230,36 +236,48 @@ const callbacks: HostCallbacks["http"] = {
 export function nativeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const bridge = native();
   if (!bridge?.httpStart || !bridge.httpAbort) return Promise.reject(new TypeError("The app's HTTP bridge is unavailable"));
-  if (init.redirect === "error" && !bridge.httpStartNoRedirect) return Promise.reject(new TypeError("Update the app to send model requests securely"));
-  const start = (init.redirect === "error" ? bridge.httpStartNoRedirect! : bridge.httpStart).bind(bridge);
+  const req = typeof Request !== "undefined" && input instanceof Request ? input : null;
+  const redirect = init.redirect ?? req?.redirect;
+  if (redirect === "error" && !bridge.httpStartNoRedirect) return Promise.reject(new TypeError("Update the app to send model requests securely"));
+  const start = (redirect === "error" ? bridge.httpStartNoRedirect! : bridge.httpStart).bind(bridge);
   const abort = bridge.httpAbort.bind(bridge);
 
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  const method = (init.method ?? "GET").toUpperCase();
+  const method = (init.method ?? req?.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = {};
-  new Headers(init.headers ?? {}).forEach((v, k) => (headers[k] = v));
+  new Headers(init.headers ?? req?.headers ?? {}).forEach((v, k) => (headers[k] = v));
   const body = init.body == null ? null : typeof init.body === "string" ? init.body : String(init.body);
+  const signal = init.signal ?? req?.signal;
   const id = crypto.randomUUID();
 
   return new Promise<Response>((resolve, reject) => {
-    if (init.signal?.aborted) {
+    if (signal?.aborted) {
       reject(new DOMException("Canceled", "AbortError"));
       return;
     }
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
     let settled = false;
     let done = false;
+    const onAbort = (): void => {
+      if (!done) abort(id);
+      fail(new DOMException("Canceled", "AbortError"));
+    };
     const stream = new ReadableStream<Uint8Array>({
       start(c) {
         controller = c;
       },
       cancel() {
-        abort(id);
+        signal?.removeEventListener("abort", onAbort);
         inflight.delete(id);
+        if (!done) {
+          done = true;
+          abort(id);
+        }
       },
     });
     const fail = (err: Error): void => {
       inflight.delete(id);
+      signal?.removeEventListener("abort", onAbort);
       if (!settled) {
         settled = true;
         reject(err);
@@ -274,21 +292,17 @@ export function nativeFetch(input: RequestInfo | URL, init: RequestInit = {}): P
         }
       }
     };
-    const onAbort = (): void => {
-      abort(id);
-      fail(new DOMException("Canceled", "AbortError"));
-    };
-    init.signal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     inflight.set(id, {
       head(status, statusText, hdrs) {
         if (settled) return;
-        settled = true;
-        // 204/304 不能带 body；status 0 说明宿主那边连都没连上
+        // 204/304 不能带 body；status 0 说明宿主那边连都没连上（必须在置 settled 前拒掉，否则 Promise 会一直悬着）
         if (status <= 0) {
           fail(new TypeError("Network error"));
           return;
         }
+        settled = true;
         const nobody = status === 204 || status === 304 || method === "HEAD";
         resolve(new Response(nobody ? null : stream, { status, statusText, headers: hdrs }));
       },
@@ -302,7 +316,11 @@ export function nativeFetch(input: RequestInfo | URL, init: RequestInit = {}): P
       },
       end() {
         inflight.delete(id);
-        init.signal?.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
+        if (!settled) {
+          fail(new TypeError("Network error"));
+          return;
+        }
         if (done) return;
         done = true;
         try {
@@ -312,7 +330,6 @@ export function nativeFetch(input: RequestInfo | URL, init: RequestInit = {}): P
         }
       },
       error(message) {
-        init.signal?.removeEventListener("abort", onAbort);
         fail(new TypeError(message || "Network error"));
       },
     });
@@ -379,11 +396,12 @@ export function downloadUpdate(
   });
 }
 
-/** 与页面自己同源的地址（资源、字体）不必绕道宿主。 */
+/** 与页面自己同源的地址（资源、字体）以及 data:/blob: 不必绕道宿主。 */
 function external(input: RequestInfo | URL): boolean {
   const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   try {
-    return new URL(href, location.href).origin !== location.origin;
+    const u = new URL(href, location.href);
+    return (u.protocol === "http:" || u.protocol === "https:") && u.origin !== location.origin;
   } catch {
     return false;
   }
@@ -470,7 +488,7 @@ export function installNative(): void {
   window.__fsOcr = imageCallbacks(recognitions);
   window.__fsHost = {
     visibility: (v) => {
-      for (const fn of visibilityListeners) fn(v);
+      for (const fn of [...visibilityListeners]) fn(v);
       hostHooks.visibility(v);
     },
     beforeBack: () => hostHooks.beforeBack(),

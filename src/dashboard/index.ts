@@ -23,7 +23,7 @@ import { reasonOf as reason } from "../lib/reason.ts";
 import { coarsePointer } from "../lib/pointer.ts";
 import { fillMeta } from "../lib/speak.ts";
 import { BOOKS_KEY, parseChapterId, type Book } from "../books/types.ts";
-import { localStorage } from "../sync/storage.ts";
+import { HOME_SNAPSHOT_KEY, localStorage } from "../sync/storage.ts";
 import { createUiTracker, isUiEvent, type UiEvent } from "../lib/uiUsage.ts";
 import { onSyncUpdated } from "../lib/syncUpdated.ts";
 import { decorateIcons, icon } from "../ui/icons.ts";
@@ -97,6 +97,16 @@ const fmtDate = (ts: number): string =>
 
 const PANES = ["articles", "review", "words", "stats", "books"] as const;
 type Pane = (typeof PANES)[number];
+let reviewOrigin: "words" | "articles" = "words";
+
+function syncReviewBackLabel(): void {
+  const label = reviewOrigin === "articles" ? "Back to reading" : "Back to vocabulary";
+  if ($("review-back-label")) $("review-back-label").textContent = label;
+  else if ($("review-back")) {
+    const textNode = [...$("review-back").childNodes].find(n => n.nodeType === 3);
+    if (textNode) textNode.textContent = label;
+  }
+}
 
 /** load=false 用于「队列已经装好了，只是切个面板」，见 openArticleReview。 */
 function show(pane: Pane, load = true): void {
@@ -104,7 +114,7 @@ function show(pane: Pane, load = true): void {
     const panel = $(`pane-${p}`);
     if (!panel) continue;
     panel.hidden = p !== pane;
-    const active = p === pane || (document.body.classList.contains("app") && ((pane === "review" && p === "words") || (["books", "stats"].includes(pane) && p === "articles")));
+    const active = p === pane || (document.body.classList.contains("app") && ((pane === "review" && p === reviewOrigin) || (["books", "stats"].includes(pane) && p === "articles")));
     document.querySelector(`.tab[data-tab="${p}"]`)?.classList.toggle("active", active);
     document.querySelector(`.tab[data-tab="${p}"]`)?.setAttribute("aria-current", active ? "page" : "false");
   }
@@ -117,6 +127,7 @@ function show(pane: Pane, load = true): void {
     $("workspace-search").hidden = pane !== "articles";
     $("words-chat").hidden = pane !== "words";
   }
+  if ($("paste-article")) $("paste-article").hidden = pane !== "articles";
   if ($("show-books")) $("show-books").hidden = pane !== "articles";
   if ($("import-book")) $("import-book").hidden = pane !== "books";
   if ($("words-search")) $("words-search").hidden = pane !== "words";
@@ -150,7 +161,13 @@ window.addEventListener("hashchange", () => {
 
 for (const btn of document.querySelectorAll<HTMLButtonElement>(".tab")) {
   tracked(btn, `nav.${btn.dataset["tab"] as Pane}`);
-  btn.addEventListener("click", () => show(btn.dataset["tab"] as Pane));
+  btn.addEventListener("click", () => {
+    const next = btn.dataset["tab"] as Pane;
+    if (next === "review" && $("pane-review")?.hidden && dueWords === 0 && dueArticles > 0) {
+      setQueue("articles", false);
+    }
+    show(next);
+  });
 }
 tracked($("to-options"), "nav.options");
 $("to-options").addEventListener("click", (e) => {
@@ -294,7 +311,23 @@ function renderMaterialDetail(a: Article): HTMLElement {
       : state === "blocked" ? `Could not upload; kept on this device: ${waiting}`
       : state === "local" ? "Only on this device: sync is disabled or this content is kept local"
       : "Sync status is temporarily unavailable"));
-  if (state === "unknown") {
+  if (state === "pending") {
+    const syncNow = el("button", "mini", "Sync now");
+    syncNow.addEventListener("click", async () => {
+      syncNow.disabled = true;
+      syncNow.textContent = "Syncing…";
+      try {
+        const res = await send<{ ok?: boolean; error?: string }>({ type: "sync:run" });
+        if (!res?.ok) throw new Error(res?.error || "Sync failed");
+        await loadMaterialDetail(a.id);
+      } catch (err) {
+        syncNow.disabled = false;
+        syncNow.textContent = "Retry sync";
+        syncNow.title = reason(err);
+      }
+    });
+    line.append(syncNow);
+  } else if (state === "unknown") {
     const retry = el("button", "mini", "Retry");
     retry.addEventListener("click", () => void loadMaterialDetail(a.id));
     line.append(retry);
@@ -305,25 +338,81 @@ function renderMaterialDetail(a: Article): HTMLElement {
   return box;
 }
 
+let articlesHydrated = false;
+let wordsHydrated = false;
+let snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface HomeUiSnapshot {
+  v: 1;
+  articles: Article[];
+  speed: SpeedSummary | null;
+  books: Record<string, Book>;
+  snippets?: Snippet[];
+  dueWords: number;
+  dueArticles: number;
+}
+
+function canWriteHomeSnapshot(): boolean {
+  const win = window as unknown as { __PREVIEW__?: unknown; __ALLOW_HOME_SNAPSHOT__?: boolean };
+  return document.body.classList.contains("app") && (!win.__PREVIEW__ || win.__ALLOW_HOME_SNAPSHOT__ === true);
+}
+
+function scheduleHomeSnapshotSave(): void {
+  if (!canWriteHomeSnapshot()) return;
+  if (snapshotTimer !== null) clearTimeout(snapshotTimer);
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = null;
+    try {
+      const compactBooks: Record<string, Book> = {};
+      for (const [id, b] of Object.entries(books)) {
+        compactBooks[id] = { ...b, resources: [] };
+      }
+      const payload: HomeUiSnapshot = {
+        v: 1,
+        articles: articles.slice(0, 120),
+        speed,
+        books: compactBooks,
+        ...(wordsHydrated ? { snippets: snippets.slice(0, 120) } : {}),
+        dueWords,
+        dueArticles,
+      };
+      window.localStorage.setItem(HOME_SNAPSHOT_KEY, JSON.stringify(payload));
+    } catch {
+      /* Storage quota or disabled WebStorage never blocks reading. */
+    }
+  }, 60);
+}
+
 async function loadArticles(): Promise<void> {
+  if (articlesHydrated) {
+    void fetchArticles(true).catch(() => undefined);
+    return;
+  }
   await guarded($("articles"), fetchArticles);
 }
 /** onlyIfChanged：后台刷新用。取回来的和手里这份一样就什么都不动——重画会收起正选着的字、打断正要点下去的那一下。 */
 async function fetchArticles(onlyIfChanged = false): Promise<void> {
-  const res = await send<{ articles: Article[]; speed?: SpeedSummary | null }>({ type: "articles:list" });
-  // 走 localStorage() 而不是 chrome.storage.local：App 里数据在同步库那一份下，
-  // 扩展的这个页面没装过垫片，退回真正的 chrome.storage.local——那边本来就没有书。
-  const shelf = ((await localStorage().get(BOOKS_KEY))[BOOKS_KEY] ?? {}) as Record<string, Book>;
+  const [res, shelfRaw] = await Promise.all([
+    send<{ articles: Article[]; speed?: SpeedSummary | null }>({ type: "articles:list" }),
+    // 走 localStorage() 而不是 chrome.storage.local：App 里数据在同步库那一份下，
+    // 扩展的这个页面没装过垫片，退回真正的 chrome.storage.local——那边本来就没有书。
+    localStorage().get(BOOKS_KEY),
+  ]);
+  if (typeof document === "undefined" || !document?.body) return;
+  const shelf = (shelfRaw[BOOKS_KEY] ?? {}) as Record<string, Book>;
   // 速度摘要的 updatedTs 每次落库都是「现在」，带着它比的话永远不一样
   const face = (a: Article[], sp: SpeedSummary | null, b: Record<string, Book>): string => JSON.stringify([a, sp && { ...sp, updatedTs: 0 }, b]);
-  if (onlyIfChanged && face(res.articles ?? [], res.speed ?? null, shelf) === face(articles, speed, books)) return;
+  const unchanged = onlyIfChanged && articlesHydrated && face(res.articles ?? [], res.speed ?? null, shelf) === face(articles, speed, books);
   articles = res.articles ?? [];
   books = shelf;
+  speed = res.speed ?? null;
+  articlesHydrated = true;
+  scheduleHomeSnapshotSave();
+  if (unchanged) return;
   for (const id of selectedArticles) if (!articles.some(a => a.id === id)) selectedArticles.delete(id);
   for (const id of classifications.keys()) if (!articles.some(a => a.id === id)) classifications.delete(id);
   for (const id of expandedArticles) if (!articles.some(a => a.id === id)) expandedArticles.delete(id);
   for (const id of materialDetails.keys()) if (!articles.some(a => a.id === id)) materialDetails.delete(id);
-  speed = res.speed ?? null;
   void renderReadingHome(articles, speed, navigateHome, books);
   renderArticles();
 }
@@ -347,8 +436,17 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 function renderArticles(): void {
   const q = searchInput.value.trim().toLowerCase();
   // 有搜索词，框就得开着：框收着而筛选还在生效的话，列表少了一半都不知道为什么。
-  // 浏览器后退时会把输入框里的字填回来，那时候没人点过搜索键
-  if (q && !searchBox.classList.contains("open")) setSearchOpen(true);
+  // 浏览器后退时会把输入框里的字填回来，那时候没人点过搜索键。
+  // App 里框装在 #article-tools 抽屉内：抽屉开着框就绝不能 inert，抽屉收着框随抽屉收起。
+  const hasToolsDrawer = Boolean($("article-tools"));
+  const toolsOpen = Boolean($<HTMLDetailsElement>("article-tools")?.open);
+  if (hasToolsDrawer) {
+    if (searchBox.classList.contains("open") !== toolsOpen || searchInput.hasAttribute("inert") === toolsOpen) {
+      setSearchOpen(toolsOpen);
+    }
+  } else if (q && !searchBox.classList.contains("open")) {
+    setSearchOpen(true);
+  }
   const filter = finishFilter;
   /*
    * 书里的章不在这份列表里露面——它们在书架那一栏按书折成一行，
@@ -376,8 +474,17 @@ function renderArticles(): void {
   updateArticleSelection();
   const done = list.filter((a) => a.finished).length;
   $("article-summary").textContent = `${quantity(list.length, "article")}${!filter && done ? ` · ${done} finished` : ""}`;
+  if ($("clear-article-filters")) $("clear-article-filters").hidden = !(q || filter) || list.length === 0;
 
   const box = $("articles");
+  const activeEl = document.activeElement && box.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+  const activeArticleId = activeEl?.closest?.<HTMLElement>(".article-card")?.dataset.articleId ?? "";
+  const activeSelector = !activeEl || typeof activeEl.matches !== "function" ? ""
+    : activeEl.matches(".detail-toggle") ? ".detail-toggle"
+    : activeEl.matches(".reading-action") ? ".reading-action"
+    : activeEl.matches(".article-menu > summary") ? ".article-menu > summary"
+    : activeEl.matches('input[type="checkbox"]') ? 'input[type="checkbox"]'
+    : activeEl.matches(".title a") ? ".title a" : "";
   box.textContent = "";
   if (list.length === 0) {
     const isApp = document.body.classList.contains("app");
@@ -394,7 +501,7 @@ function renderArticles(): void {
         const add = el("button", "secondary empty-action");
         add.type = "button";
         add.append(icon("plus"), "Paste URL");
-        add.addEventListener("click", () => $<HTMLDialogElement>("article-dialog")?.showModal());
+        add.addEventListener("click", () => { track("articles.add"); openArticleDialog(); });
         actions.append(add);
         if ($("show-books")) {
           const shelf = el("button", "secondary empty-action", "Open bookshelf");
@@ -406,15 +513,29 @@ function renderArticles(): void {
       } else if (q || filter) {
         const clear = el("button", "secondary empty-action", "Clear filters");
         clear.type = "button";
-        clear.addEventListener("click", () => {
-          finishFilter = "";
-          for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
-            b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === ""));
-          }
-          closeSearch();
-          renderArticles();
-        });
+        clear.addEventListener("click", () => clearArticleFilters());
         wrap.append(clear);
+      } else if (queueOnly) {
+        const actions = el("div", "empty-actions-row");
+        const add = el("button", "secondary empty-action");
+        add.type = "button";
+        add.append(icon("plus"), "Paste URL");
+        add.addEventListener("click", () => { track("articles.add"); openArticleDialog(); });
+        actions.append(add);
+        if (loose.some(a => a.finished)) {
+          const viewFinished = el("button", "secondary empty-action", "View finished");
+          viewFinished.type = "button";
+          viewFinished.addEventListener("click", () => {
+            if ($("article-tools")) $<HTMLDetailsElement>("article-tools").open = true;
+            finishFilter = "done";
+            for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
+              b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === "done"));
+            }
+            renderArticles();
+          });
+          actions.append(viewFinished);
+        }
+        wrap.append(actions);
       }
       box.append(wrap);
       return;
@@ -432,14 +553,7 @@ function renderArticles(): void {
     } else if (loose.length && (q || filter)) {
       const clear = el("button", "secondary empty-action", "Clear filters");
       clear.type = "button";
-      clear.addEventListener("click", () => {
-        finishFilter = "";
-        for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
-          b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === ""));
-        }
-        closeSearch();
-        renderArticles();
-      });
+      clear.addEventListener("click", () => clearArticleFilters());
       wrap.append(clear);
     }
     box.append(wrap);
@@ -448,6 +562,7 @@ function renderArticles(): void {
 
   for (const a of list) {
     const card = el("div", "card article-card");
+    card.dataset.articleId = a.id;
     const source = el("div", "article-source", (a.title || hostnameOf(a.url)).slice(0, 1).toUpperCase());
     source.setAttribute("aria-hidden", "true");
     card.append(source);
@@ -514,6 +629,12 @@ function renderArticles(): void {
       void loadMaterialDetail(a.id);
     });
     const menu = el("details", "article-menu");
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      for (const other of document.querySelectorAll<HTMLDetailsElement>(".article-menu[open]")) {
+        if (other !== menu) other.open = false;
+      }
+    });
     const menuToggle = tracked(el("summary"), "articles.menu");
     menuToggle.append(icon("more")); menuToggle.title = "Article actions";
     menuToggle.setAttribute("aria-label", `Article actions: ${a.title || a.url}`);
@@ -548,6 +669,7 @@ function renderArticles(): void {
     }
 
     const bar = el("div", "progress");
+    bar.setAttribute("aria-hidden", "true");
     const fill = el("i");
     fill.style.width = `${(ratio * 100).toFixed(1)}%`;
     bar.append(fill);
@@ -570,6 +692,10 @@ function renderArticles(): void {
     card.classList.toggle("selected", selectedArticles.has(a.id));
     box.append(card);
   }
+  if (activeArticleId && activeSelector) {
+    const restoredCard = [...box.querySelectorAll<HTMLElement>(".article-card")].find(c => c.dataset.articleId === activeArticleId);
+    restoredCard?.querySelector<HTMLElement>(activeSelector)?.focus({ preventScroll: true });
+  }
 }
 
 /* ---- 筛选与搜索 ---- */
@@ -586,6 +712,25 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>("#finish-filter b
   });
 }
 
+function clearArticleFilters(focusInput = false): void {
+  finishFilter = "";
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#finish-filter button")) {
+    b.setAttribute("aria-pressed", String((b.dataset["filter"] ?? "") === ""));
+  }
+  const toolsOpen = Boolean($<HTMLDetailsElement>("article-tools")?.open);
+  const hadQuery = searchInput.value !== "";
+  if (toolsOpen) {
+    searchInput.value = "";
+    searchCounted = false;
+    setSearchOpen(true);
+    renderArticles();
+    if (focusInput) searchInput.focus({ preventScroll: true });
+    return;
+  }
+  if (hadQuery) closeSearch();
+  else renderArticles();
+}
+$("clear-article-filters")?.addEventListener("click", () => clearArticleFilters(true));
 /** 每展开一次只记一回「输入了搜索词」：按键数没有意义，要知道的是展开之后到底搜没搜。 */
 let searchCounted = false;
 
@@ -620,12 +765,22 @@ searchInput.addEventListener("input", () => {
 searchInput.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   e.preventDefault();
+  const panel = $<HTMLDetailsElement>("article-tools");
+  if (panel?.open) {
+    if (searchInput.value || finishFilter) clearArticleFilters(true);
+    else {
+      panel.open = false;
+      $("workspace-search")?.focus();
+    }
+    return;
+  }
   closeSearch();
   searchToggle.focus();
 });
 // 空着走开就自己收起来。焦点是落到搜索键上的不算——那一下交给键自己的 click 去收，
-// 这儿先收了的话 click 看到的是「收着」，会反手再打开
+// 这儿先收了的话 click 看到的是「收着」，会反手再打开。App 抽屉展开期间搜索框常驻可见，绝不能变 inert。
 searchBox.addEventListener("focusout", (e) => {
+  if ($<HTMLDetailsElement>("article-tools")?.open) return;
   if (searchBox.contains(e.relatedTarget as Node | null)) return;
   if (!searchInput.value.trim()) closeSearch();
 });
@@ -809,7 +964,42 @@ function setWordSearchOpen(open: boolean, focus = false): void {
   toggle.setAttribute("aria-expanded", String(!panel.hidden));
   toggle.dataset["filtered"] = String(filtered);
   toggle.title = filtered ? "Search vocabulary (filters active)" : panel.hidden ? "Search vocabulary" : "Close vocabulary search";
+  toggle.setAttribute("aria-label", toggle.title);
   if (focus) $("q-word").focus();
+}
+
+function makePhoneticsAccessible(root: ParentNode): void {
+  for (const phonetic of root.querySelectorAll<HTMLElement>(".ph")) {
+    if (phonetic.getAttribute("role") === "button") continue;
+    phonetic.tabIndex = 0;
+    phonetic.setAttribute("role", "button");
+    phonetic.setAttribute("aria-label", `${phonetic.textContent}. Read aloud`);
+    phonetic.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        phonetic.click();
+      }
+    });
+  }
+}
+
+function updateWordSummary(matchCount: number): void {
+  const app = document.body.classList.contains("app");
+  const filtered = hasWordFilter();
+  const queued = snippets.filter((s) => s.cardId).length;
+  if ($("nav-word-count")) $("nav-word-count").textContent = String(snippets.length);
+  const summary = $("word-summary");
+  if (app) {
+    summary.textContent = filtered ? quantity(matchCount, "match", "matches") : "";
+    summary.hidden = !summary.textContent;
+    const clearBtn = $("clear-word-filters");
+    if (clearBtn) clearBtn.hidden = !filtered || matchCount === 0;
+    const bar = $("word-filter-bar");
+    if (bar) bar.hidden = summary.hidden && (clearBtn?.hidden ?? true);
+    setWordSearchOpen(!$("word-tools").hidden);
+  } else {
+    summary.textContent = `Total: ${quantity(snippets.length, "record")}; ${queued} in the review queue`;
+  }
 }
 
 function syncKindPills(): void {
@@ -829,9 +1019,24 @@ function clearWordFilters(): void {
 }
 
 async function loadWords(): Promise<void> {
+  if (wordsHydrated) {
+    void send<{ snippets: Snippet[] }>({ type: "snippets:list" }).then((res) => {
+      const next = res.snippets ?? [];
+      const changed = JSON.stringify(next) !== JSON.stringify(snippets);
+      snippets = next;
+      wordsHydrated = true;
+      scheduleHomeSnapshotSave();
+      if (!changed) return;
+      for (const id of expandedWords) if (!snippets.some(s => s.id === id)) expandedWords.delete(id);
+      renderWords();
+    }).catch(() => undefined);
+    return;
+  }
   await guarded($("words"), async () => {
     const res = await send<{ snippets: Snippet[] }>({ type: "snippets:list" });
     snippets = res.snippets ?? [];
+    wordsHydrated = true;
+    scheduleHomeSnapshotSave();
     for (const id of expandedWords) if (!snippets.some(s => s.id === id)) expandedWords.delete(id);
     renderWords();
   });
@@ -860,14 +1065,7 @@ function renderWords(): void {
     );
   });
 
-  const queued = snippets.filter((s) => s.cardId).length;
-  if ($("nav-word-count")) $("nav-word-count").textContent = String(snippets.length);
-  const summary = $("word-summary");
-  if (app) {
-    summary.textContent = q || kind ? quantity(list.length, "match", "matches") : "";
-    summary.hidden = !summary.textContent;
-    setWordSearchOpen(!$("word-tools").hidden);
-  } else summary.textContent = `Total: ${quantity(snippets.length, "record")}; ${queued} in the review queue`;
+  updateWordSummary(list.length);
 
   const box = $("words");
   box.textContent = "";
@@ -911,10 +1109,20 @@ function renderWords(): void {
       add.addEventListener("click", async () => {
         add.disabled = true;
         try {
-          const res = await send<{ ok: boolean }>({ type: "snippet:enqueue", id: s.id });
+          const res = await send<{ ok: boolean; card?: { id: string } | null }>({ type: "snippet:enqueue", id: s.id });
           if (!res?.ok) throw new Error("This vocabulary record no longer exists");
-          await loadWords();
-          if (app) void refreshWordReviewCount();
+          const hadFocus = document.activeElement === add;
+          s.cardId = res.card?.id ?? "queued";
+          add.replaceWith(el("span", "pill done", "In review"));
+          if (!app) {
+            const menuNode = row.querySelector(".word-actions");
+            if (menuNode && !row.querySelector(".word-review-pill")) {
+              row.insertBefore(el("span", "pill done word-review-pill", "In review"), menuNode);
+            }
+          }
+          updateWordSummary(box.querySelectorAll(".word-card").length);
+          if (hadFocus) card.querySelector<HTMLElement>("summary, a, button")?.focus({ preventScroll: true });
+          void refreshWordReviewCount();
         } catch (err) {
           add.disabled = false;
           add.textContent = "Could not add. Try again.";
@@ -951,9 +1159,20 @@ function renderWords(): void {
       // 确认的那一下才算：头一下只是把键扳上，两下都记的话删一条算两次
       track("words.delete");
       try {
+        const hadFocus = card.contains(document.activeElement);
+        const nextFocus = (card.nextElementSibling ?? card.previousElementSibling)?.querySelector<HTMLElement>("summary, button, a") ?? $("q-word");
         await send({ type: "snippet:delete", id: s.id });
-        await loadWords();
-        if (app) void refreshWordReviewCount();
+        snippets = snippets.filter(item => item.id !== s.id);
+        expandedWords.delete(s.id);
+        const remaining = box.querySelectorAll(".word-card").length - 1;
+        if (remaining > 0) {
+          card.remove();
+          updateWordSummary(remaining);
+          if (hadFocus) nextFocus?.focus({ preventScroll: true });
+        } else {
+          renderWords();
+        }
+        void refreshWordReviewCount();
       } catch (err) {
         del.disabled = false;
         del.textContent = "Could not delete. Try again.";
@@ -1041,27 +1260,21 @@ function renderWords(): void {
     }
     if (app) {
       sub.classList.add("app-word-source"); detail.append(sub, controls);
-      for (const phonetic of detail.querySelectorAll<HTMLElement>(".ph")) {
-        phonetic.tabIndex = 0; phonetic.setAttribute("role", "button");
-        phonetic.setAttribute("aria-label", `${phonetic.textContent}. Read aloud`);
-        phonetic.addEventListener("keydown", event => {
-          if (event.key === "Enter" || event.key === " ") { event.preventDefault(); phonetic.click(); }
-        });
-      }
     }
+    makePhoneticsAccessible(card);
     box.append(card);
   }
 }
 
 document.addEventListener("click", event => {
   const target = event.target as Node | null;
-  for (const menu of document.querySelectorAll<HTMLDetailsElement>(".word-actions[open]")) {
+  for (const menu of document.querySelectorAll<HTMLDetailsElement>(".word-actions[open], .article-menu[open]")) {
     if (!target || !menu.contains(target)) menu.open = false;
   }
 });
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
-  for (const menu of document.querySelectorAll<HTMLDetailsElement>(".word-actions[open]")) {
+  for (const menu of document.querySelectorAll<HTMLDetailsElement>(".word-actions[open], .article-menu[open]")) {
     menu.open = false;
     menu.querySelector("summary")?.focus();
   }
@@ -1085,14 +1298,16 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>("#kind-pills butt
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
+$("clear-word-filters")?.addEventListener("click", clearWordFilters);
 $("words-search")?.addEventListener("click", () => {
   const opening = $("word-tools").hidden || hasWordFilter();
   setWordSearchOpen(opening, opening);
 });
 $("word-tools")?.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !hasWordFilter()) {
-    event.preventDefault(); setWordSearchOpen(false); $("words-search").focus();
-  }
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  if (hasWordFilter()) clearWordFilters();
+  else { setWordSearchOpen(false); $("words-search").focus(); }
 });
 
 /* ==================== 复习 ==================== */
@@ -1127,12 +1342,15 @@ function paintBadge(): void {
   if ($("home-due-count")) $("home-due-count").textContent = String(total);
   $("seg-words-n").textContent = dueWords > 0 ? String(dueWords) : "";
   $("seg-articles-n").textContent = dueArticles > 0 ? String(dueArticles) : "";
+  scheduleHomeSnapshotSave();
 }
 
 function setQueue(k: Queue, load = true): void {
   queueKind = k;
   for (const b of document.querySelectorAll<HTMLButtonElement>(".seg")) {
-    b.classList.toggle("active", b.dataset["queue"] === k);
+    const active = b.dataset["queue"] === k;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
   }
   if (load) void loadReview();
 }
@@ -1195,6 +1413,34 @@ function renderStats(s: ReviewStats, kind: Queue): void {
   paintBadge();
 }
 
+function reviewExitButton(): HTMLButtonElement {
+  const isApp = document.body.classList.contains("app");
+  const label = isApp && reviewOrigin === "words" ? "Back to vocabulary" : "Back to reading";
+  const back = el("button", "secondary empty-action", label);
+  back.type = "button";
+  back.addEventListener("click", () => {
+    if (isApp) $("review-back")?.click();
+    else show("articles");
+  });
+  return back;
+}
+
+function renderSessionProgress(current: number, total: number): HTMLElement {
+  const progress = el("div", "review-progress");
+  progress.append(el("span", undefined, `Reviewed this session: ${current + 1} / ${total}`));
+  const progressBar = el("div", "progress");
+  progressBar.setAttribute("role", "progressbar");
+  progressBar.setAttribute("aria-label", "Session review progress");
+  progressBar.setAttribute("aria-valuemin", "0");
+  progressBar.setAttribute("aria-valuemax", String(total));
+  progressBar.setAttribute("aria-valuenow", String(current));
+  const progressFill = el("i");
+  progressFill.style.width = `${current / total * 100}%`;
+  progressBar.append(progressFill);
+  progress.append(progressBar);
+  return progress;
+}
+
 function renderReview(): void {
   paintReviewUndo();
   if (queueKind === "articles") {
@@ -1213,23 +1459,21 @@ function renderReview(): void {
       badge,
       el("div", "empty", queue.length === 0 ? "No cards due now. Read an article and discover some new words." : "Review complete 🎉"),
     );
-    const back = el("button", "secondary empty-action", document.body.classList.contains("app") ? "Back to vocabulary" : "Back to reading");
-    back.type = "button";
-    back.addEventListener("click", () => {
-      if (document.body.classList.contains("app")) $("review-back")?.click();
-      else show("articles");
-    });
-    wrap.append(back);
+    const actions = el("div", "empty-actions-row");
+    if (dueArticles > 0) {
+      const toArticles = tracked(el("button", "primary empty-action", `Review ${quantity(dueArticles, "due article")}`), "review.queue.articles");
+      toArticles.type = "button";
+      toArticles.addEventListener("click", () => setQueue("articles"));
+      actions.append(toArticles);
+    }
+    actions.append(reviewExitButton());
+    wrap.append(actions);
     area.append(wrap);
     return;
   }
 
   const wrap = el("div", "reviewer");
-  const progress = el("div", "review-progress");
-  progress.append(el("span", undefined, `Reviewed this session: ${cursor + 1} / ${queue.length}`));
-  const progressBar = el("div", "progress");
-  const progressFill = el("i"); progressFill.style.width = `${cursor / queue.length * 100}%`; progressBar.append(progressFill);
-  progress.append(progressBar); wrap.append(progress);
+  wrap.append(renderSessionProgress(cursor, queue.length));
   const face = el("div", "face");
   const s = item.snippet;
 
@@ -1238,6 +1482,7 @@ function renderReview(): void {
     const phon = el("div", "phon");
     // 念 s.text 而不是卡面上的 item.card.key：卡面是词元（leak），音标配的是原形式（leaks）
     fillMeta(phon, { phonetic: s.phonetic, pos: s.pos, word: s.text }, "  ");
+    makePhoneticsAccessible(phon);
     face.append(phon);
   }
 
@@ -1378,6 +1623,15 @@ $("review-undo").addEventListener("click", async () => {
   finally { grading = false; paintReviewUndo(); }
 });
 
+function showConfigNeeded(out: HTMLElement, message?: string): void {
+  out.replaceChildren(el("span", undefined, message ?? "Configure your model connection in Settings first."));
+  const setup = el("button", "mini", "Set up model connection");
+  setup.type = "button";
+  setup.style.marginLeft = "8px";
+  setup.addEventListener("click", () => void send({ type: "options:open", section: "model" }));
+  out.append(setup);
+}
+
 /** 翻卡本身不花 token（用的是划词时存下的内容），这几个按钮才会调 LLM。 */
 function assistBar(item: ReviewCardView): HTMLElement {
   const box = el("div", "assist");
@@ -1403,11 +1657,9 @@ function assistBar(item: ReviewCardView): HTMLElement {
           cardId: item.card.id,
           mode,
         });
-        out.textContent = res.ok
-          ? (res.text ?? "")
-          : res.needsConfig
-            ? (res.error ?? "Configure your model connection in Settings first.")
-            : `Failed: ${res.error ?? "Unknown error"}`;
+        if (res.ok) out.textContent = res.text ?? "";
+        else if (res.needsConfig) showConfigNeeded(out, res.error);
+        else out.textContent = `Failed: ${res.error ?? "Unknown error"}`;
       } catch (err) {
         out.textContent = `Failed: ${reason(err)}. Select again to retry.`;
       } finally {
@@ -1476,6 +1728,10 @@ async function loadArticleQueue(): Promise<void> {
 /** 打开某一篇的回顾：装好这一篇就切过去，不要被队列的自动加载覆盖。 */
 async function openArticleReview(articleId: string): Promise<void> {
   clearReviewUndo();
+  if (document.body.classList.contains("app") && document.body.dataset.pane === "articles") {
+    reviewOrigin = "articles";
+    syncReviewBackLabel();
+  }
   const res = await send<{ items: ArticleReviewView[]; stats: ReviewStats }>({
     type: "article:review-due",
     articleId,
@@ -1507,7 +1763,25 @@ function renderNoCard(st: ArticleReviewState): void {
     : st.hasText
       ? "Review materials are still being prepared. Try again shortly."
       : "This article was finished before article reviews were available, so its text was not saved. Read it again to the completion threshold to prepare review materials.";
-  area.append(el("div", "empty", msg));
+  const wrap = el("div", "empty-state");
+  const badge = el("div", "empty-icon");
+  badge.append(icon("review"));
+  wrap.append(badge, el("div", "empty", msg));
+  const actions = el("div", "empty-actions-row");
+  if (dueArticles > 0) {
+    const viewDue = el("button", "primary empty-action", `Review ${quantity(dueArticles, "due article")}`);
+    viewDue.type = "button";
+    viewDue.addEventListener("click", () => void loadArticleQueue());
+    actions.append(viewDue);
+  } else if (dueWords > 0) {
+    const toWords = tracked(el("button", "primary empty-action", `Review ${quantity(dueWords, "due word")}`), "review.queue.words");
+    toWords.type = "button";
+    toWords.addEventListener("click", () => setQueue("words"));
+    actions.append(toWords);
+  }
+  actions.append(reviewExitButton());
+  wrap.append(actions);
+  area.append(wrap);
 }
 
 function renderArticleReview(): void {
@@ -1519,12 +1793,26 @@ function renderArticleReview(): void {
   if (!item) {
     const msg =
       aQueue.length === 0 ? "No articles due now. Finish an article and it will appear here for review in a few days." : "Article review complete 🎉";
-    area.append(el("div", "empty", msg));
+    const wrap = el("div", "empty-state");
+    const badge = el("div", "empty-icon");
+    badge.append(icon("review"));
+    wrap.append(badge, el("div", "empty", msg));
+    const actions = el("div", "empty-actions-row");
+    if (dueWords > 0) {
+      const toWords = tracked(el("button", "primary empty-action", `Review ${quantity(dueWords, "due word")}`), "review.queue.words");
+      toWords.type = "button";
+      toWords.addEventListener("click", () => setQueue("words"));
+      actions.append(toWords);
+    }
+    actions.append(reviewExitButton());
+    wrap.append(actions);
+    area.append(wrap);
     return;
   }
 
   const a = item.article;
   const wrap = el("div", "reviewer wide");
+  wrap.append(renderSessionProgress(aCursor, aQueue.length));
   const face = el("div", "face");
 
   face.append(el("div", "atitle", a.title || a.url));
@@ -1626,11 +1914,13 @@ function articleTools(item: ArticleReviewView, has: boolean): HTMLElement {
       renderArticleReview();
       return;
     }
-    out.textContent = res.noText
-      ? "The article text was not saved because article reviews were added later. Read it again to save the text."
-      : res.needsConfig
-        ? (res.error ?? "Configure your model connection in Settings first.")
-        : `Failed: ${res.error ?? "Unknown error"}`;
+    if (res.noText) {
+      out.textContent = "The article text was not saved because article reviews were added later. Read it again to save the text.";
+    } else if (res.needsConfig) {
+      showConfigNeeded(out, res.error);
+    } else {
+      out.textContent = `Failed: ${res.error ?? "Unknown error"}`;
+    }
   });
 
   bar.append(open, gen);
@@ -1641,12 +1931,28 @@ function articleTools(item: ArticleReviewView, has: boolean): HTMLElement {
 /* ==================== 启动 ==================== */
 decorateIcons();
 const addDialog = $<HTMLDialogElement>("article-dialog");
-$("add-article")?.addEventListener("click", () => { track("articles.add"); $("add-hint").hidden = true; addDialog.showModal(); });
-$("close-add")?.addEventListener("click", () => addDialog.close());
+function closeArticleDialog(): void {
+  if (!addDialog) return;
+  if (typeof addDialog.close === "function") addDialog.close();
+  else addDialog.removeAttribute("open");
+}
+function openArticleDialog(): void {
+  if (!addDialog) return;
+  $("add-hint").hidden = true;
+  const input = $<HTMLInputElement>("add-url");
+  input?.removeAttribute("aria-invalid");
+  if (typeof addDialog.showModal === "function") addDialog.showModal();
+  else addDialog.setAttribute("open", "");
+  input?.focus();
+  if (input?.value) input.select();
+}
+$("add-article")?.addEventListener("click", () => { track("articles.add"); openArticleDialog(); });
+$("paste-article")?.addEventListener("click", () => { track("articles.add"); openArticleDialog(); });
+$("close-add")?.addEventListener("click", () => closeArticleDialog());
 addDialog?.addEventListener("click", event => {
   if (event.target === addDialog) {
     const bounds = addDialog.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) addDialog.close();
+    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeArticleDialog();
   }
 });
 if (!document.body.classList.contains("app")) $("add")?.addEventListener("submit", event => {
@@ -1663,15 +1969,16 @@ if (!document.body.classList.contains("app")) $("add")?.addEventListener("submit
 });
 window.addEventListener("load", () => { document.documentElement.scrollTop = 0; }, { once: true });
 document.querySelector(".app-sidebar .brand")?.addEventListener("click", e => { e.preventDefault(); show("articles"); });
-$("words-review")?.addEventListener("click", () => { track("nav.review"); setQueue("words", false); show("review"); });
+$("words-review")?.addEventListener("click", () => { reviewOrigin = "words"; syncReviewBackLabel(); track("nav.review"); setQueue("words", false); show("review"); });
 const openSearch = (): void => { show("articles"); if ($("article-tools")) $<HTMLDetailsElement>("article-tools").open = true; setSearchOpen(true); searchInput.focus(); };
 $("show-books")?.addEventListener("click", () => { track("nav.books"); show("books"); });
 $("reading-back")?.addEventListener("click", () => { track("nav.articles"); show("articles"); });
 $("reading-statistics")?.addEventListener("click", () => { track("nav.stats"); show("stats"); });
-$("review-back")?.addEventListener("click", () => show("words"));
+$("review-back")?.addEventListener("click", () => show(reviewOrigin));
 $("article-tools")?.addEventListener("toggle", () => {
   const panel = $<HTMLDetailsElement>("article-tools");
   $("workspace-search")?.setAttribute("aria-expanded", String(panel.open));
+  setSearchOpen(panel.open);
   if (!panel.open && managingArticles) $("manage-articles").click();
   renderArticles();
 });
@@ -1704,6 +2011,34 @@ const sep = raw.indexOf(":");
 const initial = (sep < 0 ? raw : raw.slice(0, sep)) as Pane;
 const target = sep < 0 ? "" : decodeURIComponent(raw.slice(sep + 1));
 
+function hydrateHomeFromSnapshot(): void {
+  if (!document.body.classList.contains("app")) return;
+  try {
+    const rawSnapshot = window.localStorage.getItem(HOME_SNAPSHOT_KEY);
+    if (!rawSnapshot) return;
+    const snap = JSON.parse(rawSnapshot) as Partial<HomeUiSnapshot>;
+    if (snap?.v !== 1 || !Array.isArray(snap.articles)) return;
+    articles = snap.articles;
+    speed = snap.speed ?? null;
+    books = snap.books && typeof snap.books === "object" ? snap.books : {};
+    dueWords = typeof snap.dueWords === "number" ? snap.dueWords : 0;
+    dueArticles = typeof snap.dueArticles === "number" ? snap.dueArticles : 0;
+    articlesHydrated = true;
+    if (Array.isArray(snap.snippets)) {
+      snippets = snap.snippets;
+      wordsHydrated = true;
+      renderWords();
+    }
+    paintBadge();
+    void renderReadingHome(articles, speed, navigateHome, books);
+    renderArticles();
+  } catch {
+    /* Corrupted snapshot falls back cleanly to async IndexedDB read. */
+  }
+}
+
+hydrateHomeFromSnapshot();
+
 if (initial === "review" && target) {
   show("review", false);
   void openArticleReview(target);
@@ -1717,6 +2052,7 @@ void (async () => {
     // limit 0：只要统计，不必把整个队列拖回来
     send<{ items: ArticleReviewView[]; stats: ReviewStats }>({ type: "article:review-due", limit: 0 }),
   ]);
+  if (typeof document === "undefined" || !document?.body) return;
   dueWords = w.dueNow;
   dueArticles = a.stats.dueNow;
   paintBadge();

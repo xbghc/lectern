@@ -1027,3 +1027,727 @@ test('Android home screen beforeBack closes dialogs and steps back through sub-p
     assert.deepEqual(Array.from(dom.window.__previewErrors), []);
   } finally { close(); }
 });
+
+test('leaving Android settings with unsaved edits prompts once and suppresses duplicate beforeunload dialog', async () => {
+  const html = pages.appOptions.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"appOptions",state:"populated",tab:"articles"}</script>');
+  let close;
+  let confirmCalls = 0;
+  let allowConfirm = false;
+  const navigations = [];
+  const dom = new JSDOM(html, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      close = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.confirm = () => { confirmCalls++; return allowConfirm; };
+      const origInfo = window.console.info.bind(window.console);
+      window.console.info = (...args) => {
+        if (args[0] === '[Storybook navigation]') navigations.push(args[1]);
+        else origInfo(...args);
+      };
+    },
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 40));
+  try {
+    await settle();
+    const { document, Event, __fsHost } = dom.window;
+    const type = (id, value) => {
+      const input = document.getElementById(id);
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    type('ctxChars', '900');
+    assert.equal(document.getElementById('savebar').classList.contains('is-dirty'), true);
+
+    // 1. User cancels leaving via bottom navigation: 1 prompt, stays on page, beforeunload still active later.
+    allowConfirm = false;
+    document.querySelector('.phone-settings-nav a[href="index.html#articles"]').click();
+    assert.equal(confirmCalls, 1);
+    assert.deepEqual(navigations, []);
+
+    // 2. User confirms leaving via bottom navigation: 1 prompt total, subsequent beforeunload does NOT preventDefault.
+    allowConfirm = true;
+    document.querySelector('.phone-settings-nav a[href="index.html#articles"]').click();
+    assert.equal(confirmCalls, 2);
+    assert.deepEqual(navigations, ['index.html#articles']);
+    const unloadAfterNav = new Event('beforeunload', { cancelable: true });
+    dom.window.dispatchEvent(unloadAfterNav);
+    assert.equal(unloadAfterNav.defaultPrevented, false, 'beforeunload must not prompt a second time after user confirmed leaving');
+
+    // 3. New edits re-arm the guard; confirming via Android Back also prompts only once.
+    type('ctxChars', '950');
+    confirmCalls = 0;
+    allowConfirm = true;
+    assert.equal(__fsHost.beforeBack(), false, 'host can proceed with goBack()');
+    assert.equal(confirmCalls, 1);
+    const unloadAfterBack = new Event('beforeunload', { cancelable: true });
+    dom.window.dispatchEvent(unloadAfterBack);
+    assert.equal(unloadAfterBack.defaultPrevented, false, 'beforeunload must not prompt a second time after Back confirmation');
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
+  } finally { close(); }
+});
+
+test('Android top update banner downloads and installs directly in place, and Settings exposes cached/downloaded updates immediately', async () => {
+  const release = {
+    tag_name: 'v0.3.40',
+    body: 'Direct update notes',
+    assets: [{ name: 'lectern-v0.3.40.apk', browser_download_url: 'https://github.com/xbghc/lectern/releases/download/v0.3.40/lectern-v0.3.40.apk', size: 2097152 }],
+  };
+  const previewConfig = {
+    page: 'app',
+    state: 'populated',
+    tab: 'articles',
+    localStorage: {
+      'fs:update:auto': 'on',
+      'fs:update:install': 'off',
+      'fs:update:last': String(Date.now()),
+      'fs:update:found': JSON.stringify(release),
+    },
+  };
+  let closeHome;
+  let readyApk = '';
+  let downloads = 0;
+  let installs = 0;
+  let failNextDownload = true;
+  const navigations = [];
+  const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+  const seededHome = new JSDOM(pages.app.replace(
+    '<!--PREVIEW_CONFIG-->',
+    `<script>window.__PREVIEW__=${JSON.stringify(previewConfig)}</script>`,
+  ), {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closeHome = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      const origInfo = window.console.info.bind(window.console);
+      window.console.info = (...args) => {
+        if (args[0] === '[Storybook navigation]') navigations.push(args[1]);
+        else origInfo(...args);
+      };
+      window.Native = {
+        version: () => '0.3.33',
+        isDebugBuild: () => false,
+        isMetered: () => true,
+        canSilentUpdate: () => false,
+        updateReady: () => readyApk,
+        updateFailure: () => '',
+        updateArm() {},
+        updateDownload(_url, expectedBytes) {
+          downloads++;
+          setTimeout(() => {
+            if (failNextDownload) {
+              failNextDownload = false;
+              window.__fsUpdate.error('Network interrupted');
+              return;
+            }
+            window.__fsUpdate.progress(1048576, expectedBytes);
+            readyApk = '0.3.40';
+            window.__fsUpdate.done();
+          }, 10);
+        },
+        updateInstall() { installs++; },
+      };
+    },
+  });
+  try {
+    await settle();
+    const { document } = seededHome.window;
+    const bar = document.querySelector('.update-bar');
+    assert.ok(bar, 'update banner appears on home screen');
+    assert.equal(bar.querySelector('a'), null, 'update action is a direct button, not a settings link');
+    const act = bar.querySelector('button.primary');
+    assert.equal(act.textContent, 'Update');
+
+    // First tap: simulated network failure offers Retry in-place without navigating to settings.
+    act.click();
+    await settle(40);
+    assert.deepEqual(navigations, [], 'clicking Update never jumps to options.html#update');
+    assert.equal(downloads, 1);
+    assert.equal(installs, 0);
+    assert.equal(act.textContent, 'Retry');
+    assert.match(bar.textContent, /Update failed: Network interrupted/);
+
+    // Second tap: downloads directly and launches Android installer.
+    act.click();
+    await settle(40);
+    assert.equal(downloads, 2);
+    assert.equal(installs, 1);
+    assert.equal(act.textContent, 'Install');
+
+    // Subsequent tap when already downloaded calls updateInstall() without re-downloading.
+    act.click();
+    await settle(20);
+    assert.equal(downloads, 2);
+    assert.equal(installs, 2);
+    assert.deepEqual(Array.from(seededHome.window.__previewErrors), []);
+  } finally { closeHome(); }
+
+  // Settings Updates section immediately exposes Install when an update is already downloaded/cached.
+  let closeOpts;
+  let settingsInstalls = 0;
+  const optsDom = new JSDOM(pages.appOptions.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"appOptions",state:"populated",tab:"articles"}</script>'), {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closeOpts = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.Native = {
+        version: () => '0.3.33',
+        isDebugBuild: () => false,
+        isMetered: () => false,
+        canSilentUpdate: () => false,
+        updateReady: () => '0.3.40',
+        updateFailure: () => '',
+        updateArm() {},
+        updateDownload() {},
+        updateInstall() { settingsInstalls++; },
+      };
+    },
+  });
+  try {
+    await settle();
+    const installBtn = [...optsDom.window.document.querySelectorAll('button')].find(b => b.textContent === 'Install');
+    assert.ok(installBtn && !installBtn.hidden, 'Install button is immediately visible without clicking Check for updates first');
+    installBtn.click();
+    assert.equal(settingsInstalls, 1);
+    assert.deepEqual(Array.from(optsDom.window.__previewErrors), []);
+  } finally { closeOpts(); }
+});
+
+test('popup enables globally disabled translation directly in one click and workspace pending sync runs in place', async () => {
+  let closePopup;
+  const popupDom = new JSDOM(pages.popup.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"popup",state:"populated",tab:"translation"}</script>'), {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closePopup = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    },
+  });
+  const settle = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    await settle();
+    const { document, chrome } = popupDom.window;
+    document.getElementById('tab-translation').click();
+    await settle();
+    await chrome.runtime.sendMessage({ type: 'settings:set', settings: { translateEnabled: false } });
+    // Trigger refresh by re-selecting Translate tab
+    document.getElementById('tab-translation').click();
+    await settle();
+    assert.ok(document.querySelector('.feature-state').textContent.includes('Disabled in settings'));
+    const toggle = document.querySelector('[role=switch]');
+    assert.equal(toggle.disabled, false, 'switch remains directly usable when globally disabled');
+    assert.ok([...document.querySelectorAll('.translation-shortcuts button')].some(b => b.textContent === 'Enable text translation'));
+
+    // Single click turns on global translation AND enables translation on the current page.
+    toggle.click();
+    await settle();
+    assert.equal((await chrome.runtime.sendMessage({ type: 'settings:get' })).translateEnabled, true);
+    assert.equal(document.querySelector('[role=switch]').getAttribute('aria-checked'), 'true');
+    assert.deepEqual(Array.from(popupDom.window.__previewErrors), []);
+  } finally { closePopup(); }
+
+  let closeDash;
+  const dashDom = new JSDOM(pages.dashboard.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"dashboard",state:"populated",tab:"articles"}</script>'), {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closeDash = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+      window.scrollTo = () => {};
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    },
+  });
+  try {
+    await settle(70);
+    const { document, chrome } = dashDom.window;
+    let syncRuns = 0;
+    const origSend = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = msg => {
+      if (msg.type === 'sync:run') syncRuns++;
+      return origSend(msg);
+    };
+    document.querySelectorAll('#articles .article-card')[1].querySelector('button[aria-expanded]').click();
+    await settle();
+    const syncNow = [...document.querySelectorAll('.sync-line button')].find(b => b.textContent === 'Sync now');
+    assert.ok(syncNow, 'pending article sync status offers inline Sync now button');
+    syncNow.click();
+    await settle();
+    assert.equal(syncRuns, 1);
+    assert.deepEqual(Array.from(dashDom.window.__previewErrors), []);
+  } finally { closeDash(); }
+});
+
+test('mobile reader modal vocabulary sheet, CJK typography runs, auto-focused TOC and chapter-end card navigation work end-to-end', async () => {
+  const openReader = tab => {
+    const html = pages.reader.replace('<!--PREVIEW_CONFIG-->', `<script>window.__PREVIEW__=${JSON.stringify({ page: 'reader', state: 'populated', tab })}</script>`);
+    let close;
+    const dom = new JSDOM(html, {
+      url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+      beforeParse(window) {
+        close = window.close.bind(window);
+        window.structuredClone = structuredClone;
+        window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+        window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+        window.scrollBy = window.scrollTo = () => {};
+        window.Native = { speak() {}, stopSpeaking() {} };
+        window.matchMedia = query => ({ matches: query === '(max-width: 720px)', addEventListener() {}, removeEventListener() {} });
+        window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+        window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); this.dispatchEvent(new window.Event('close')); };
+      },
+    });
+    return { dom, close };
+  };
+  const settle = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
+
+  // 1. Book reader: chapter-end primary Next card, auto-focused active chapter in TOC, backdrop dismiss, and CJK script runs.
+  const book = openReader('bookReader');
+  try {
+    await settle();
+    const { document, MouseEvent } = book.dom.window;
+    document.getElementById('reader-intro-done').click();
+    await settle();
+
+    const chapterNav = document.querySelector('#article nav.chapter-nav');
+    assert.ok(chapterNav, 'chapter navigation uses semantic <nav>');
+    assert.equal(chapterNav.getAttribute('aria-label'), 'Chapter navigation');
+    const nextBtn = chapterNav.querySelector('.chapter-nav-next');
+    assert.ok(nextBtn);
+    assert.match(nextBtn.textContent, /Next chapter[\s\S]*Chapter 2: One Question at a Time/);
+
+    const zhRuns = [...document.querySelectorAll('#article .body [data-reader-script="zh"]')].map(n => n.textContent);
+    assert.ok(zhRuns.some(t => t.includes('阅读是一种练习。')));
+    assert.ok(zhRuns.some(t => t.includes('学而时习之，不亦说乎？')));
+    assert.ok(zhRuns.every(t => !t.includes('Read slowly')));
+
+    document.getElementById('article').click();
+    document.getElementById('reader-toc').click();
+    const contents = document.getElementById('reader-contents');
+    assert.equal(contents.open, true);
+    const activeChapter = contents.querySelector('.reader-chapter[aria-current="page"]');
+    assert.equal(document.activeElement, activeChapter, 'opening Contents focuses the current chapter');
+    contents.getBoundingClientRect = () => new book.dom.window.DOMRect(0, 200, 390, 500);
+    contents.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 180, clientY: 80 }));
+    assert.equal(contents.open, false, 'backdrop tap outside Contents dismisses modal');
+    assert.deepEqual(Array.from(book.dom.window.__previewErrors), []);
+  } finally { book.close(); }
+
+  // 2. Article reader: #sheet modal dialog accessibility, focus trap, downward drag-to-dismiss, Escape, and beforeBack.
+  const article = openReader('articles');
+  try {
+    await settle();
+    const { document, KeyboardEvent, MouseEvent, __fsHost } = article.dom.window;
+    document.getElementById('reader-intro-done').click();
+    await settle();
+
+    document.getElementById('article').click();
+    document.getElementById('reader-more').click();
+    const wordsBtn = document.getElementById('words');
+    assert.equal(wordsBtn.getAttribute('aria-haspopup'), 'dialog');
+    wordsBtn.click();
+    await settle();
+
+    const sheet = document.getElementById('sheet');
+    const backdrop = document.getElementById('sheet-backdrop');
+    assert.equal(sheet.hidden, false);
+    assert.equal(backdrop.hidden, false);
+    assert.equal(sheet.getAttribute('role'), 'dialog');
+    assert.equal(sheet.getAttribute('aria-modal'), 'true');
+    assert.equal(wordsBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(document.getElementById('article').inert, true);
+    assert.equal(document.getElementById('sheet-count').textContent, '3 records');
+
+    const phonetic = sheet.querySelector('.ph');
+    assert.ok(phonetic);
+    assert.equal(phonetic.getAttribute('role'), 'button');
+    assert.equal(phonetic.tabIndex, 0);
+
+    // Tab and Shift+Tab trap focus strictly inside #sheet.
+    const closeBtn = document.getElementById('sheet-close');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(document.activeElement, closeBtn);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    assert.equal(document.activeElement, phonetic);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(document.activeElement, closeBtn);
+
+    // Downward pointer drag on #sheet-head tracks --sheet-drag-y and dismisses at >= 32px.
+    const header = document.getElementById('sheet-head');
+    const pointer = (el, type, x, y) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperties(ev, { pointerId: { value: 1 }, isPrimary: { value: true } });
+      el.dispatchEvent(ev);
+    };
+    pointer(header, 'pointerdown', 120, 400);
+    pointer(header, 'pointermove', 120, 420);
+    assert.equal(sheet.style.getPropertyValue('--sheet-drag-y'), '20px');
+    assert.equal(sheet.hidden, false);
+    pointer(header, 'pointermove', 120, 436);
+    assert.equal(sheet.hidden, true);
+    assert.equal(document.getElementById('article').inert, false);
+    assert.equal(wordsBtn.getAttribute('aria-expanded'), 'false');
+
+    // Escape and Android beforeBack both dismiss #sheet cleanly.
+    document.getElementById('article').click();
+    document.getElementById('reader-more').click();
+    wordsBtn.click();
+    await settle();
+    assert.equal(sheet.hidden, false);
+    assert.equal(__fsHost.beforeBack(), true);
+    assert.equal(sheet.hidden, true);
+
+    document.getElementById('article').click();
+    document.getElementById('reader-more').click();
+    wordsBtn.click();
+    await settle();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(sheet.hidden, true);
+    assert.deepEqual(Array.from(article.dom.window.__previewErrors), []);
+  } finally { article.close(); }
+});
+
+test('mobile home workspace keeps paste-article reachable, search non-inert, filters 1-tap clearable, review origin-aware, and statistics keyboard-navigable', async () => {
+  const html = pages.app.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"app",state:"populated",tab:"articles"}</script>');
+  let close;
+  const dom = new JSDOM(html, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      close = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+      window.scrollTo = () => {};
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+      window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); };
+    },
+  });
+  const settle = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    await settle();
+    const { document, Event, FocusEvent, KeyboardEvent } = dom.window;
+
+    // 1. Paste URL action is reachable on non-empty Reading queue (without #add-article) and focuses #add-url immediately.
+    assert.equal(document.getElementById('add-article'), null);
+    const pasteBtn = document.getElementById('paste-article');
+    assert.ok(pasteBtn);
+    assert.equal(pasteBtn.hidden, false);
+    pasteBtn.click();
+    assert.equal(document.getElementById('article-dialog').open, true);
+    assert.equal(document.activeElement, document.getElementById('add-url'));
+    document.getElementById('close-add').click();
+    assert.equal(document.getElementById('article-dialog').open, false);
+
+    // 2. Continue Reading card surfaces metadata and descriptive aria-label while preserving "continue" button text.
+    const continueCard = document.querySelector('.phone-continue');
+    assert.ok(continueCard);
+    assert.equal(continueCard.querySelector('.phone-continue-button').textContent, 'continue');
+    assert.match(continueCard.querySelector('.phone-continue-button').getAttribute('aria-label'), /^Continue reading /);
+    assert.match(continueCard.querySelector('.phone-continue-meta').textContent, /example\.com · Article · 40%/);
+
+    // 3. Mobile article search never becomes inert while #article-tools is open, and exposes 1-tap #clear-article-filters.
+    document.getElementById('workspace-search').click();
+    await settle();
+    const qArticle = document.getElementById('q-article');
+    assert.equal(qArticle.hasAttribute('inert'), false);
+    document.getElementById('search-box').dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    assert.equal(qArticle.hasAttribute('inert'), false, 'blurring empty #q-article while drawer is open must not set inert');
+    document.querySelector('#finish-filter [data-filter="done"]').click();
+    await settle();
+    const clearArticleFilters = document.getElementById('clear-article-filters');
+    assert.equal(clearArticleFilters.hidden, false);
+
+    // 4. Opening Review from an article card remembers Reading origin and bridges to due vocabulary on completion.
+    const reviewFromMenu = [...document.querySelectorAll('#articles .article-menu-body button')].find(b => b.textContent === 'Review');
+    assert.ok(reviewFromMenu);
+    reviewFromMenu.click();
+    await settle();
+    assert.equal(document.body.dataset.pane, 'review');
+    assert.equal(document.getElementById('review-back-label').textContent, 'Back to reading');
+    assert.ok(document.querySelector('#review-area .review-progress [role="progressbar"]'));
+    document.querySelector('#review-area .reveal').click();
+    document.querySelectorAll('#review-area .grades button')[2].click();
+    await settle();
+    assert.match(document.querySelector('#review-area .empty-state').textContent, /Article review complete/);
+    assert.ok([...document.querySelectorAll('#review-area .empty-state button')].some(b => /Review 2 due words/.test(b.textContent)));
+    document.getElementById('review-back').click();
+    await settle();
+    assert.equal(document.body.dataset.pane, 'articles');
+
+    // Clear article filters in 1 tap and keep #q-article interactive and focused.
+    qArticle.value = 'event';
+    qArticle.dispatchEvent(new Event('input', { bubbles: true }));
+    clearArticleFilters.click();
+    assert.equal(qArticle.value, '');
+    assert.equal(qArticle.hasAttribute('inert'), false);
+    assert.equal(document.activeElement, qArticle);
+    qArticle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(document.getElementById('article-tools').open, false);
+
+    // 5. Vocabulary hides #paste-article, exposes 1-tap #clear-word-filters on non-empty match, and supports two-stage Escape.
+    document.querySelector('.tab[data-tab="words"]').click();
+    await settle();
+    assert.equal(pasteBtn.hidden, true);
+    document.getElementById('words-search').click();
+    const kindFilter = document.getElementById('kind-filter');
+    kindFilter.value = 'word';
+    kindFilter.dispatchEvent(new Event('change', { bubbles: true }));
+    const clearWordFilters = document.getElementById('clear-word-filters');
+    assert.equal(clearWordFilters.hidden, false);
+    document.getElementById('word-tools').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(kindFilter.value, '', 'first Escape clears active vocabulary filter');
+    assert.equal(document.getElementById('word-tools').hidden, false);
+    document.getElementById('word-tools').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(document.getElementById('word-tools').hidden, true, 'second Escape closes vocabulary search tools');
+
+    // 6. Mobile Statistics supports keyboard scrubbing across date ranges and bars.
+    document.querySelector('.tab[data-tab="articles"]').click();
+    await settle();
+    document.getElementById('reading-statistics').click();
+    await settle(80);
+    assert.equal(pasteBtn.hidden, true);
+    const barsGroup = document.querySelector('#statistics .phone-stat-bars');
+    assert.ok(barsGroup);
+    barsGroup.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    const barButtons = document.querySelectorAll('#statistics .phone-stat-bars button');
+    assert.equal(barButtons[5].getAttribute('aria-pressed'), 'true');
+    assert.equal(document.activeElement, barButtons[5]);
+    const rangesGroup = document.querySelector('#statistics .phone-stat-ranges');
+    rangesGroup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    assert.equal(document.querySelector('#statistics .phone-stat-ranges button').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
+  } finally { close(); }
+});
+
+test('mobile vocabulary chat empty-state recovery, auto-growing composer, sheet drag-dismiss and settings invalid-disclosure unfolding work end-to-end', async () => {
+  // 1. Empty vocabulary chat disables dead composer/picker controls and offers direct "Back to reading" recovery.
+  const navigations = [];
+  const emptyHtml = pages.chat.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"chat",state:"empty",tab:"articles"}</script>');
+  let closeEmpty;
+  const emptyDom = new JSDOM(emptyHtml, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closeEmpty = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      const origInfo = window.console.info.bind(window.console);
+      window.console.info = (...args) => {
+        if (args[0] === '[Storybook navigation]') navigations.push(args[1]);
+        else origInfo(...args);
+      };
+    },
+  });
+  try {
+    await chatSettle();
+    const { document } = emptyDom.window;
+    assert.equal(document.getElementById('chat-select').disabled, true);
+    assert.equal(document.getElementById('chat-input').disabled, true);
+    assert.equal(document.getElementById('chat-starters').hidden, true);
+    const backAction = document.querySelector('.phone-chat-welcome a.phone-chat-empty-action');
+    assert.ok(backAction);
+    assert.equal(backAction.textContent, 'Back to reading');
+    backAction.click();
+    assert.deepEqual(navigations, ['index.html#articles']);
+    assert.deepEqual(Array.from(emptyDom.window.__previewErrors), []);
+  } finally { closeEmpty(); }
+
+  // 2. Populated vocabulary chat: auto-growing composer caps at 108px & resets on submit, and sheet dialogs dismiss via handle drag or backdrop tap.
+  const { dom, close } = chatPreview('populated');
+  try {
+    await chatSettle();
+    const { document, Event, MouseEvent } = dom.window;
+    const input = document.getElementById('chat-input');
+    let mockedScrollHeight = 140;
+    Object.defineProperty(input, 'scrollHeight', { get: () => mockedScrollHeight, configurable: true });
+    input.value = 'Line 1\nLine 2\nLine 3\nLine 4';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    assert.equal(input.style.height, '108px');
+    assert.equal(input.style.overflowY, 'auto');
+
+    document.getElementById('chat-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(input.style.height, '', 'submitting message resets inline composer height');
+    await chatSettle();
+
+    // Word picker dismisses on downward drag of .sheet-handle.
+    document.getElementById('chat-select').click();
+    await chatSettle();
+    const picker = document.getElementById('chat-picker');
+    assert.equal(picker.open, true);
+    const pickerHandle = picker.querySelector('.sheet-handle');
+    const pointer = (el, type, x, y) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperties(ev, { pointerId: { value: 1 }, isPrimary: { value: true } });
+      el.dispatchEvent(ev);
+    };
+    pointer(pickerHandle, 'pointerdown', 180, 300);
+    pointer(pickerHandle, 'pointermove', 180, 340);
+    assert.equal(picker.open, false, 'dragging .sheet-handle downward dismisses word picker');
+
+    // History dialog marks active thread aria-current="true" and dismisses on backdrop tap outside bounds.
+    document.getElementById('chat-history').click();
+    const historyDialog = document.getElementById('chat-history-dialog');
+    assert.equal(historyDialog.open, true);
+    assert.ok(historyDialog.querySelector('.phone-chat-history-item[aria-current="true"]'));
+    historyDialog.getBoundingClientRect = () => new dom.window.DOMRect(0, 260, 390, 500);
+    pointer(historyDialog, 'pointerdown', 180, 100);
+    historyDialog.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 180, clientY: 100 }));
+    assert.equal(historyDialog.open, false, 'backdrop tap outside history sheet dismisses dialog');
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
+  } finally { close(); }
+
+  // 3. Mobile Settings unfolds collapsed disclosure sections when an inner or nested control fails validation.
+  const optsHtml = pages.appOptions.replace('<!--PREVIEW_CONFIG-->', '<script>window.__PREVIEW__={page:"appOptions",state:"populated",tab:"articles"}</script>');
+  let closeOpts;
+  const optsDom = new JSDOM(optsHtml, {
+    url: 'https://preview.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+    beforeParse(window) {
+      closeOpts = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.HTMLTextAreaElement.prototype.reportValidity = () => false;
+    },
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const { document, Event } = optsDom.window;
+    const excluded = document.getElementById('excluded');
+    const blocklistSection = excluded.closest('details.settings-section');
+    assert.equal(blocklistSection.open, false);
+    excluded.value = 'https://example.com/search?bad=1';
+    excluded.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('save').click();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(excluded.getAttribute('aria-invalid'), 'true');
+    assert.equal(blocklistSection.open, true, 'saving an invalid rule automatically unfolds its collapsed settings-section');
+
+    const baseUrl = document.getElementById('baseUrl');
+    const modelAdvanced = document.getElementById('model-advanced');
+    const modelSection = baseUrl.closest('details.settings-section');
+    assert.equal(modelAdvanced.open, false);
+    assert.equal(modelSection.open, false);
+    baseUrl.dispatchEvent(new Event('invalid', { bubbles: false, cancelable: true }));
+    assert.equal(modelAdvanced.open, true);
+    assert.equal(modelSection.open, true, 'nested invalid control unfolds both inner and outer disclosures');
+    const groupTitles = [...document.querySelectorAll('.settings-group-title')].map(n => n.textContent);
+    assert.deepEqual(groupTitles, ['Connection & AI', 'Reading & translation', 'Data & app']);
+    assert.deepEqual(Array.from(optsDom.window.__previewErrors), []);
+  } finally { closeOpts(); }
+});
+
+test('mobile home renders cached snapshot synchronously on frame 0 without waiting for async backend loading', async () => {
+  const snapshot = {
+    v: 1,
+    articles: [
+      {
+        id: 'https://example.com/instant-resume',
+        url: 'https://example.com/instant-resume',
+        title: 'Instant Resume Article',
+        totalWords: 1200,
+        trackedWords: 1000,
+        wordsRead: 450,
+        paragraphCount: 12,
+        readParagraphCount: 5,
+        sessionCount: 1,
+        totalMs: 180000,
+        maxSessionMs: 180000,
+        firstSeenTs: 1000,
+        lastSeenTs: 3000,
+        reachedBottom: false,
+        finished: false,
+        finishedTs: null,
+      },
+      {
+        id: 'https://example.com/instant-second',
+        url: 'https://example.com/instant-second',
+        title: 'Second Queued Article Ready Immediately',
+        totalWords: 900,
+        trackedWords: 900,
+        wordsRead: 180,
+        paragraphCount: 9,
+        readParagraphCount: 2,
+        sessionCount: 1,
+        totalMs: 90000,
+        maxSessionMs: 90000,
+        firstSeenTs: 900,
+        lastSeenTs: 2000,
+        reachedBottom: false,
+        finished: false,
+        finishedTs: null,
+      },
+    ],
+    speed: null,
+    books: {},
+    snippets: [
+      {
+        id: 'snap-word-1',
+        text: 'ephemeral',
+        kind: 'word',
+        translation: '短暂的',
+        context: 'An ephemeral loading spinner.',
+        contextNote: '',
+        usage: '',
+        vocab: [],
+        articleId: 'https://example.com/instant-resume',
+        articleUrl: 'https://example.com/instant-resume',
+        articleTitle: 'Instant Resume Article',
+        createdTs: 2500,
+        cardId: 'card-1',
+      },
+    ],
+    dueWords: 4,
+    dueArticles: 1,
+  };
+  const html = pages.app.replace(
+    '<!--PREVIEW_CONFIG-->',
+    `<script>window.__PREVIEW__={page:"app",state:"populated",tab:"articles",localStorage:{"lectern:home-snapshot:v1":${JSON.stringify(JSON.stringify(snapshot))}}}</script>`,
+  );
+  let close;
+  const dom = new JSDOM(html, {
+    url: 'https://preview.invalid/',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    beforeParse(window) {
+      close = window.close.bind(window);
+      window.structuredClone = structuredClone;
+      window.TextEncoder = TextEncoder;
+      window.TextDecoder = TextDecoder;
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+      window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); };
+    },
+  });
+  try {
+    // Zero await / zero timer tick: inspect DOM synchronously right after script evaluation!
+    const { document } = dom.window;
+    assert.equal(document.getElementById('articles').textContent.includes('Loading…'), false, 'home never flashes Loading… when snapshot exists');
+    assert.match(document.querySelector('#continue-reading .phone-continue h2').textContent, /Instant Resume Article/);
+    assert.equal(document.querySelectorAll('#articles .article-card').length, 1);
+    assert.match(document.querySelector('#articles .article-card .title').textContent, /Second Queued Article Ready Immediately/);
+    assert.equal(document.getElementById('due-badge').textContent, '4');
+
+    // Controls are immediately operable at t=0ms without waiting for async settle:
+    document.getElementById('paste-article').click();
+    assert.equal(document.getElementById('article-dialog').open, true);
+    document.getElementById('close-add').click();
+
+    document.querySelector('.tab[data-tab="words"]').click();
+    assert.equal(document.getElementById('pane-words').hidden, false);
+    assert.match(document.querySelector('#words .word-card .title').textContent, /ephemeral/);
+
+    // Let background revalidation settle cleanly before tearing down JSDOM window.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(Array.from(dom.window.__previewErrors), []);
+  } finally {
+    close();
+  }
+});

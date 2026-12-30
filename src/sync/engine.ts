@@ -67,10 +67,14 @@ export async function syncRequest(path:string,init:RequestInit={},expected?:Sync
   return request(config,path,init);
 }
 export async function syncStatus():Promise<SyncStatus> {
-  const s=await syncDriver().read();return {enabled:s.config.enabled,baseUrl:s.config.baseUrl,tokenSet:Boolean(s.config.token),userId:s.config.userId,serverId:s.config.serverId,
+  const d = syncDriver();
+  const build = (s: Readonly<import("./storage.ts").SyncState>): SyncStatus => ({
+    enabled:s.config.enabled,baseUrl:s.config.baseUrl,tokenSet:Boolean(s.config.token),userId:s.config.userId,serverId:s.config.serverId,
     deviceId:s.deviceId,pending:s.outbox.length+Object.keys(s.data.archivePending??{}).length,lastSuccess:s.lastSuccess,error:s.error,running:Boolean(running),
     // reason 是上一版存下的单条字符串，还没跑过新一轮同步的状态里只有它
-    blocked:s.blocked?.count??0,blockedReasons:s.blocked?.reasons??(s.blocked?.reason?[s.blocked.reason]:[]),blockedMaterials:s.blocked?.materials??0};
+    blocked:s.blocked?.count??0,blockedReasons:[...(s.blocked?.reasons??(s.blocked?.reason?[s.blocked.reason]:[]))],blockedMaterials:s.blocked?.materials??0,
+  });
+  return d.peek ? d.peek(build) : build(await d.read());
 }
 /**
  * 把队列分成发得出去的和发不出去的。
@@ -325,9 +329,12 @@ export function runSync():Promise<SyncStatus> {
 export async function syncBefore(maxWaitMs=2500,freshMs=10_000):Promise<void> {
   try {
     if(!hasSyncStorage())return;
-    const s=await syncDriver().read();
-    if(!s.config.enabled||s.retryAt>Date.now())return;
-    if(!running&&s.lastSuccess!==null&&Date.now()-s.lastSuccess<freshMs)return;
+    const d = syncDriver();
+    const meta = d.peek
+      ? await d.peek(s => ({ enabled: s.config.enabled, retryAt: s.retryAt, lastSuccess: s.lastSuccess }))
+      : await d.read().then(s => ({ enabled: s.config.enabled, retryAt: s.retryAt, lastSuccess: s.lastSuccess }));
+    if(!meta.enabled||meta.retryAt>Date.now())return;
+    if(!running&&meta.lastSuccess!==null&&Date.now()-meta.lastSuccess<freshMs)return;
     let timeout:ReturnType<typeof setTimeout>|undefined;
     await Promise.race([runSync(),new Promise<void>(resolve=>{timeout=setTimeout(resolve,maxWaitMs);})]).finally(()=>clearTimeout(timeout));
   } catch { /* 同步出不出错都不该拦着人打开文章 */ }

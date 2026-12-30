@@ -38,13 +38,16 @@ export function isExternal(href: string): boolean {
  * 换页前要做的事。阅读器把「停掉追踪」挂在这里：session:end 是 pagehide 时才发的，
  * 而那时 IndexedDB 的事务多半赶不上换页——先停、再 flush、最后才动 location。
  */
-export const navigation = { beforeLeave: async (): Promise<void> => undefined };
+export const navigation = {
+  canLeave: (): boolean => true,
+  beforeLeave: async (): Promise<void> => undefined,
+};
 
 let leaving = false;
 
 /** 所有换页的唯一出口：后台的 tabs.create / openOptionsPage、站外链接、window.open 都走这里。 */
 export async function go(url: string): Promise<void> {
-  if (leaving) return;
+  if (leaving || !navigation.canLeave()) return;
   leaving = true;
   try {
     await navigation.beforeLeave();
@@ -52,10 +55,22 @@ export async function go(url: string): Promise<void> {
   } catch (err) {
     console.warn("[lectern] Cleanup before navigation failed; continuing navigation", err);
   }
+  const sameDocument = (() => {
+    try {
+      const prev = new URL(location.href);
+      const next = new URL(url, prev);
+      return next.origin === prev.origin && next.pathname === prev.pathname && next.search === prev.search && next.hash.length > 0;
+    } catch {
+      return false;
+    }
+  })();
   location.href = url;
-  // 真换了页这条定时器跟着旧页一起没；没换成（同一个地址、只差一个锚点）就得把锁放开，
-  // 不然往后每一次 App 内的跳转都悄悄不动
-  setTimeout(() => { leaving = false; }, 1500);
+  // 真换了页这条定时器跟着旧页一起没；只改锚点时当场就换完了，立刻放开以免挡住下一次点击
+  if (sameDocument) {
+    leaving = false;
+  } else {
+    setTimeout(() => { leaving = false; }, 1500);
+  }
 }
 
 export const shim: ChromeShim = installChromeShim({
@@ -149,4 +164,5 @@ document.addEventListener(
   true,
 );
 
-bootBackground();
+// 迁移与阅读速度摘要回填放到首帧之后：不与页面首屏取数争抢同一把数据锁
+setTimeout(() => bootBackground(), 180);

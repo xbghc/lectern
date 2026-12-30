@@ -117,6 +117,19 @@ function archiveControl(): HTMLElement {
   });
   return el('div', { class: 'archive-control' }, [save, status]);
 }
+async function enableGlobalTranslation(enableOnPage: boolean): Promise<void> {
+  if (controlBusy) return;
+  controlBusy = true;
+  try {
+    await ask({ type: 'settings:set', settings: { translateEnabled: true } });
+    if (enableOnPage && state) {
+      const next = await askPage({ type: 'page:translation-toggle', enabled: true });
+      if (next) state = next;
+    }
+    await refresh();
+  } catch (error) { panels[tab].append(el('p', { class: 'error', role: 'alert' }, [reasonOf(error)])); }
+  finally { controlBusy = false; }
+}
 function renderTranslation(): void {
   paintLive = null;
   const root = panels.translation;
@@ -125,29 +138,36 @@ function renderTranslation(): void {
   const globallyEnabled = translation?.globallyEnabled ?? !!state?.translateHere;
   const site = translation?.scope === 'site';
   const host = hostnameOf(activeTab?.url ?? '');
-  const toggle = button('', () => void changePage({ type: 'page:translation-toggle', enabled: !enabled }), `toggle${enabled ? ' on' : ''}`);
+  const toggle = button('', () => {
+    if (!globallyEnabled) { void enableGlobalTranslation(true); return; }
+    void changePage({ type: 'page:translation-toggle', enabled: !enabled });
+  }, `toggle${enabled ? ' on' : ''}`);
   toggle.setAttribute('role', 'switch'); toggle.setAttribute('aria-checked', String(enabled)); toggle.setAttribute('aria-label', "Translation on this page");
-  toggle.disabled = !state || !globallyEnabled;
+  toggle.disabled = !state;
   const scope = el('select', { id: 'translation-scope' }, [el('option', { value: 'page' }, ["This page only"]), el('option', { value: 'site' }, ["Always on for this site"])]);
-  scope.value = site ? 'site' : 'page'; scope.disabled = !globallyEnabled || !host || !enabled;
+  scope.value = site ? 'site' : 'page'; scope.disabled = !state || !host || site;
   // Broader whitelist rules must not be silently removed by a page-specific control.
   scope.options[0]!.disabled = site;
   scope.addEventListener('change', () => {
     if (scope.value !== 'site' || !activeTab?.url) return;
+    const targetUrl = activeTab.url;
     scope.disabled = true;
-    void ask({ type: 'translation:allow-site', url: activeTab.url }).then(() => changePage({ type: 'page:translation-toggle', enabled: true }))
-      .catch(error => { scope.disabled = false; root.append(el('p', { role: 'alert' }, [reasonOf(error)])); });
+    void (async () => {
+      if (!globallyEnabled) await ask({ type: 'settings:set', settings: { translateEnabled: true } });
+      await ask({ type: 'translation:allow-site', url: targetUrl });
+      await changePage({ type: 'page:translation-toggle', enabled: true });
+    })().catch(error => { scope.disabled = false; root.append(el('p', { role: 'alert' }, [reasonOf(error)])); });
   });
   const feature = el('div', { class: 'popup-feature' }, [
     el('div', { class: 'translation-page-context' }, [icon('book'), host || "Current page"]),
     el('div', { class: 'feature-heading' }, [el('span', { class: 'feature-icon' }, [icon('words')]), el('div', { class: 'feature-title' }, [
       el('h3', {}, ["Text translation"]), el('span', { class: `feature-state${enabled ? ' is-on' : ''}` }, [el('i'), !state ? "Translation is unavailable on this page" : !globallyEnabled ? "Disabled in settings" : enabled ? "Select text to translate" : "Off on this page"])]), toggle]),
     el('div', { class: 'translation-scope' }, [el('label', { for: 'translation-scope' }, ["Enable for"]), scope]),
-    el('p', { class: 'scope-explanation' }, [!globallyEnabled ? "Enable text translation in settings." : site ? "Enabled by this site's allowlist rule. Pausing this page does not change that rule. Manage sites in settings." : "Applies to this page load. Reloading restores this site's default settings."]),
+    el('p', { class: 'scope-explanation' }, [!globallyEnabled ? (state ? "Turn on above to enable text translation and translate on this page." : "Text translation is disabled. Enable it below for supported pages.") : site ? "Enabled by this site's allowlist rule. Pausing this page does not change that rule. Manage sites in settings." : "Applies to this page load. Reloading restores this site's default settings."]),
   ]);
   const shortcuts = el('div', { class: 'translation-shortcuts' });
   if (state?.screenshot === 'available') shortcuts.append(button("Screenshot translation", () => { void askPage({ type: 'page:screenshot' }).finally(() => window.close()); }));
-  shortcuts.append(button(globallyEnabled ? "Open vocabulary" : "Translation settings", () => globallyEnabled ? openDashboard('words') : void chrome.runtime.openOptionsPage(), 'text-btn'));
+  shortcuts.append(button(globallyEnabled ? "Open vocabulary" : "Enable text translation", () => globallyEnabled ? openDashboard('words') : void enableGlobalTranslation(true), 'text-btn'));
   feature.append(shortcuts);
   const panel = el('button', { type: 'button', class: 'popup-panel-link', id: 'open-panel' }, [
     el('span', {}, [icon('words'), "Words on this page"]),

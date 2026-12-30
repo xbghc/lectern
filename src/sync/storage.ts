@@ -22,8 +22,11 @@ export interface SyncState {
   blocked?: {count:number;reasons?:string[];reason?:string;materials?:number};
   archiveErrors?: Record<string, { version: string; reason: string }>;
 }
+export const HOME_SNAPSHOT_KEY = "lectern:home-snapshot:v1";
+
 export interface StateDriver {
   read(): Promise<SyncState>;
+  peek?<T>(fn: (state: Readonly<SyncState>) => T): Promise<T>;
   update<T>(fn: (state: SyncState) => T): Promise<T>;
 }
 let dataQueue:Promise<unknown>=Promise.resolve();
@@ -42,40 +45,147 @@ export const freshState = (data: Record<string, unknown> = {}): SyncState => ({
 });
 export function memoryDriver(initial = freshState()): StateDriver {
   let state = structuredClone(initial);
-  return { async read() { return structuredClone(state); }, async update(fn) {
-    const next = structuredClone(state); const result = fn(next); state = next; return structuredClone(result);
-  } };
+  return {
+    async read() { return structuredClone(state); },
+    async peek<T>(fn: (current: Readonly<SyncState>) => T) { return fn(state); },
+    async update(fn) {
+      const next = structuredClone(state); const result = fn(next); state = next; return structuredClone(result);
+    },
+  };
 }
+
+interface StateCacheSlot {
+  state?: SyncState;
+  loading?: Promise<SyncState>;
+}
+const driverCaches = new WeakMap<object, Map<string, StateCacheSlot>>();
+function getCacheSlot(dbName: string): StateCacheSlot | null {
+  const factory = (globalThis as { indexedDB?: object }).indexedDB;
+  if (!factory || typeof factory !== "object") return null;
+  let byName = driverCaches.get(factory);
+  if (!byName) {
+    byName = new Map();
+    driverCaches.set(factory, byName);
+  }
+  let slot = byName.get(dbName);
+  if (!slot) {
+    slot = {};
+    byName.set(dbName, slot);
+  }
+  return slot;
+}
+
 /** One IDB transaction commits business data, sync versions and outbox together. */
 export function indexedDriver(seed: () => Promise<Record<string, unknown>>, name = "lectern-sync-v1", legacyName = "focus-session-sync-v1"): StateDriver {
   let opening: Promise<IDBDatabase> | undefined;
+  const instanceId = crypto.randomUUID();
+  let channel: BroadcastChannel | undefined;
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      channel = new BroadcastChannel(`lectern-idb:${name}`);
+      channel.onmessage = (ev) => {
+        if (ev.data !== instanceId) {
+          const slot = getCacheSlot(name);
+          if (slot) slot.state = undefined;
+        }
+      };
+      (channel as unknown as { unref?: () => void }).unref?.();
+    } catch { /* Sandbox without BroadcastChannel stays single-context. */ }
+  }
   const open = () => opening ??= openRenamedDb(name, legacyName, 1, db => { db.createObjectStore("state"); }).then(db => {
-    db.onversionchange=()=>{db.close();opening=undefined;};return db;
+    db.onclose = () => { opening = undefined; };
+    db.onversionchange=()=>{
+      const slot = getCacheSlot(name);
+      if (slot) slot.state = undefined;
+      db.close();
+      opening=undefined;
+    };
+    return db;
   }, error => {opening=undefined;throw error;});
   let initialized: Promise<void> | undefined;
   const ensure = () => initialized ??= (async () => {
     const db=await open();
     const exists=await new Promise<boolean>((resolve,reject)=>{
       const tx=db.transaction("state","readonly"),r=tx.objectStore("state").get("root");let found=false;
-      r.onsuccess=()=>{found=r.result!==undefined;};tx.oncomplete=()=>resolve(found);tx.onerror=tx.onabort=()=>reject(tx.error);
+      r.onsuccess=()=>{
+        found=r.result!==undefined;
+        if (found) {
+          const slot = getCacheSlot(name);
+          if (slot && !slot.state) slot.state = r.result as SyncState;
+        }
+      };
+      tx.oncomplete=()=>resolve(found);tx.onerror=tx.onabort=()=>reject(tx.error);
     });
     if(exists)return;
     const original = await seed();
     await new Promise<void>((resolve,reject) => {
+      let seeded: SyncState | undefined;
       const tx = db.transaction("state","readwrite"), store = tx.objectStore("state"), r = store.get("root");
-      r.onsuccess = () => { if (!r.result) { const state = freshState(original); trackChanges(state,{},state.data,true); store.put(state,"root"); } };
-      tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("Could not initialize the local database"));
+      r.onsuccess = () => {
+        if (!r.result) {
+          const state = freshState(original);
+          trackChanges(state,{},state.data,true);
+          store.put(state,"root");
+          seeded = state;
+        } else {
+          seeded = r.result as SyncState;
+        }
+      };
+      tx.oncomplete = () => {
+        const slot = getCacheSlot(name);
+        if (slot && seeded) slot.state = seeded;
+        resolve();
+      };
+      tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("Could not initialize the local database"));
     });
   })().catch(error=>{initialized=undefined;throw error;});
-  const run = async <T>(mode: IDBTransactionMode, fn: (state: SyncState) => T): Promise<T> => {
+  const loadSnapshot = async (): Promise<SyncState> => {
+    await ensure();
+    const slot = getCacheSlot(name);
+    if (slot?.state) return slot.state;
+    if (slot?.loading) return slot.loading;
+    const job = (async () => {
+      const db = await open();
+      return await new Promise<SyncState>((resolve, reject) => {
+        const tx = db.transaction("state", "readonly"), r = tx.objectStore("state").get("root");
+        let loaded: SyncState;
+        r.onsuccess = () => { loaded = r.result as SyncState; };
+        tx.oncomplete = () => {
+          if (slot && !slot.state) slot.state = loaded;
+          resolve(slot?.state ?? loaded);
+        };
+        tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("Could not read local data"));
+      });
+    })().finally(() => {
+      if (slot?.loading === job) slot.loading = undefined;
+    });
+    if (slot) slot.loading = job;
+    return job;
+  };
+  const peek = async <T>(fn: (state: Readonly<SyncState>) => T): Promise<T> => fn(await loadSnapshot());
+  const update = async <T>(fn: (state: SyncState) => T): Promise<T> => {
     await ensure(); const db = await open();
     return new Promise<T>((resolve,reject) => {
-      const tx = db.transaction("state", mode), store = tx.objectStore("state"), r = store.get("root"); let result: T; let error: unknown;
-      r.onsuccess = () => { try { const state = r.result as SyncState; result = fn(state); if (mode === "readwrite") store.put(state,"root"); } catch (e) { error = e; tx.abort(); } };
-      tx.oncomplete = () => resolve(structuredClone(result)); tx.onerror = tx.onabort = () => reject(error ?? tx.error ?? new Error("Could not save local data"));
+      const tx = db.transaction("state", "readwrite"), store = tx.objectStore("state"), r = tx.objectStore("state").get("root");
+      let result: T; let error: unknown; let committed: SyncState | undefined;
+      r.onsuccess = () => {
+        try {
+          const state = r.result as SyncState;
+          result = fn(state);
+          store.put(state, "root");
+          committed = state;
+        } catch (e) { error = e; tx.abort(); }
+      };
+      tx.oncomplete = () => {
+        const slot = getCacheSlot(name);
+        if (slot && committed) slot.state = committed;
+        try { channel?.postMessage(instanceId); } catch { /* Closed channel. */ }
+        resolve(structuredClone(result));
+      };
+      tx.onerror = tx.onabort = () => reject(error ?? tx.error ?? new Error("Could not save local data"));
     });
   };
-  return { read: () => run("readonly",s => s), update: fn => run("readwrite",fn) };
+  return { read: () => peek(s => structuredClone(s)), peek, update };
 }
 
 type Entry = { type: RecordType; id: string; value: any; articleId?: string };
@@ -396,7 +506,7 @@ let clearLegacy:(()=>Promise<void>)|undefined;
 let localGeneration = 0;
 const resetListeners = new Set<() => void>();
 /** Long-running work belongs to the data that existed when it started, not a later account. */
-export const dataIdentity = async (): Promise<string> => driver ? (await driver.read()).deviceId : `legacy:${localGeneration}`;
+export const dataIdentity = async (): Promise<string> => driver ? (driver.peek ? driver.peek(s => s.deviceId) : (await driver.read()).deviceId) : `legacy:${localGeneration}`;
 export async function assertDataIdentity(expected: string): Promise<void> {
   if (await dataIdentity() !== expected) throw new Error("Local data was cleared. Try again.");
 }
@@ -421,8 +531,11 @@ export function notifyDataReset(): void {
  * 每分钟一轮的空转不该让页面每分钟重画一次。
  */
 export async function notifyProjection(altered=true):Promise<void> {
-  const s=await syncDriver().read();
-  if(mirrorProjection)await mirrorProjection({settings:{...DEFAULT_SETTINGS,...object(s.data.settings)},speed:s.data.speed??null});
+  const d = syncDriver();
+  const projected = d.peek
+    ? await d.peek(s => ({ settings: { ...DEFAULT_SETTINGS, ...object(s.data.settings) }, speed: structuredClone(s.data.speed ?? null) }))
+    : await d.read().then(s => ({ settings: { ...DEFAULT_SETTINGS, ...object(s.data.settings) }, speed: s.data.speed ?? null }));
+  if(mirrorProjection)await mirrorProjection(projected);
   if(!altered)return;
   if(typeof window!=="undefined") {const EventCtor=window.CustomEvent??CustomEvent;window.dispatchEvent(new EventCtor("focus-sync-updated"));return;}
   // 没有页面开着时 sendMessage 会拒绝（Receiving end does not exist），正常
@@ -442,11 +555,21 @@ export function installStorage(stateDriver:StateDriver, mirror?: (data:Record<st
   driver=stateDriver;
   mirrorProjection=mirror;
   clearLegacy=cleanupLegacy;
+  const pickKeys = (data: Record<string, any>, keys: string | string[] | Record<string, unknown> | null): Record<string, unknown> => {
+    if (keys === null) return structuredClone(data);
+    const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+    const out: Record<string, unknown> = {};
+    for (const k of list) {
+      if (data[k] !== undefined) out[k] = structuredClone(data[k]);
+      else if (typeof keys === "object" && !Array.isArray(keys)) out[k] = structuredClone(keys[k]);
+    }
+    return out;
+  };
   installed={
     async get(keys:string|string[]|Record<string,unknown>|null=null) {
-      const {data}=await stateDriver.read(); if(keys===null)return structuredClone(data);
-      const list=typeof keys === "string"?[keys]:Array.isArray(keys)?keys:Object.keys(keys);
-      return structuredClone(Object.fromEntries(list.flatMap(k=>data[k]!==undefined?[[k,data[k]]]: typeof keys === "object"&&!Array.isArray(keys)?[[k,keys[k]]]:[])));
+      if (stateDriver.peek) return stateDriver.peek(({ data }) => pickKeys(data, keys));
+      const {data}=await stateDriver.read();
+      return pickKeys(data, keys);
     },
     async set(items:Record<string,unknown>) {await stateDriver.update(state=>{const before=structuredClone(state.data);Object.assign(state.data,structuredClone(items));trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation(Object.keys(items));},
     async remove(keys:string|string[]) {const list=Array.isArray(keys)?keys:[keys];await stateDriver.update(state=>{const before=structuredClone(state.data);for(const k of list)delete state.data[k];trackChanges(state,before,state.data);projectRecords(state);});await notifyLocalMutation(list);},
@@ -461,6 +584,7 @@ export async function resetLocal():Promise<void> {
     const keep={...(keptSettings?{settings:keptSettings}:{}),...(s.data.llm!==undefined?{llm:s.data.llm}:{})};
     Object.assign(s,freshState(keep));trackChanges(s,{},s.data,true);projectRecords(s);
   });
+  try { globalThis.localStorage?.removeItem?.(HOME_SNAPSHOT_KEY); } catch { /* Optional UI cache. */ }
   notifyDataReset();
   await clearLegacy?.();
   await notifyProjection();

@@ -216,7 +216,7 @@ export type ContentToBg =
   | { type: "article:finished"; articleId: string; ts: number; dataIdentity?: string }
   /** 页内的回顾按钮被点了。content script 开不了标签页，得后台代劳。 */
   | { type: "review:open"; articleId: string }
-  | { type: "options:open" };
+  | { type: "options:open"; section?: "model" | "sync" | "translate" };
 
 /** 名单对话里的一句。assistant 那一句是模型的回话，确认写入之后再补一句「已写入…」，下一轮模型知道改没改成。 */
 export interface RuleChatTurn {
@@ -301,7 +301,8 @@ export type PopupToBg =
   | { type: "llm:log" }
   | { type: "llm:log-clear" }
   /** 界面埋点：首页攒几秒发一批。名字是 lib/uiUsage.ts 那张表里的，表外的后台不收。 */
-  | { type: "ui:track"; events: string[] };
+  | { type: "ui:track"; events: string[] }
+  | { type: "options:open"; section?: "model" | "sync" | "translate" };
 
 export type PopupToContent =
   | { type: "page:reading-pause"; paused: boolean }

@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { autoUpdate, checkForUpdate } from "../src/app/update.ts";
+import { autoUpdate, cachedUpdate, checkForUpdate } from "../src/app/update.ts";
 
 const g = globalThis as Record<string, unknown>;
 const saved = { window: g.window, localStorage: g.localStorage, fetch: globalThis.fetch };
@@ -67,5 +67,16 @@ test("offline or disabled update checks still offer an already downloaded APK", 
   values.set("fs:update:auto", "off");
   assert.deepEqual(await autoUpdate(), { do: "ready", version: "0.3.21", silent: false });
   assert.equal(requests, 1);
+});
+
+test("cachedUpdate returns a remembered newer release and ignores corrupt or already-installed entries", async () => {
+  assert.equal(cachedUpdate(), null);
+  await checkForUpdate();
+  assert.equal(cachedUpdate()?.version, "0.3.22");
+  installedVersion = "0.3.22";
+  assert.equal(cachedUpdate(), null);
+  installedVersion = "0.3.20";
+  values.set("fs:update:found", "{not-json");
+  assert.equal(cachedUpdate(), null);
 });
 

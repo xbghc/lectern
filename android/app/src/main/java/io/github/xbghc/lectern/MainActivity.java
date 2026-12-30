@@ -26,6 +26,7 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
+import androidx.core.content.IntentCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -53,7 +54,13 @@ public class MainActivity extends ComponentActivity {
     static final String ROOT = ORIGIN + "/www/";
     static final String INDEX = ROOT + "index.html";
     static final String READER = ROOT + "read.html";
-    private static final Pattern URL_IN_TEXT = Pattern.compile("https?://[^\\s<>\"']+");
+    /**
+     * 分享文本里的第一个网址。中文标点与全角括号通常不加空格紧跟在网址后面
+     * （例如「标题 https://example.com/post，推荐」），在匹配阶段就截断。
+     */
+    private static final Pattern URL_IN_TEXT = Pattern.compile(
+            "https?://[^\\s<>\"'\\u3000-\\u303f\\uff00-\\uffef\\u2018-\\u201f]+",
+            Pattern.CASE_INSENSITIVE);
     /** 进程被杀之前记一句「刚才正等着装」，见 onCreate 里恢复它的地方。 */
     private static final String STATE_PENDING_UPDATE = "pendingUpdate";
 
@@ -104,9 +111,12 @@ public class MainActivity extends ComponentActivity {
         // window.open（回顾页的「打开原文」）要走 onCreateWindow 才拿得到地址
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
-        // Android 10–12 的深色：页面声明了 color-scheme，AUTO 会用页面自己的暗色样式而不是算法反色；13+ 不需要
+        // Android 10–12 的深色：页面声明了 color-scheme，只启用网页暗色主题而不做算法反色；13+ 不需要
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
             WebSettingsCompat.setForceDark(s, WebSettingsCompat.FORCE_DARK_AUTO);
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+                WebSettingsCompat.setForceDarkStrategy(s, WebSettingsCompat.DARK_STRATEGY_WEB_THEME_DARKENING_ONLY);
+            }
         }
 
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
@@ -305,6 +315,7 @@ public class MainActivity extends ComponentActivity {
      */
     void pickEpub(String id) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (pendingEpub != null) bridge.epubPicked(pendingEpub, null, null);
             pendingEpub = id;
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -387,6 +398,38 @@ public class MainActivity extends ComponentActivity {
     }
 
     /**
+     * 从分享文本里挑出第一个 HTTP(S) 网址，剥掉句尾夹带的英文标点和不成对的右括号，
+     * 同时保留维基百科这类网址内部成对的括号（如 `Rust_(programming_language)`）。
+     */
+    static String extractSharedUrl(String text) {
+        if (text == null) return null;
+        Matcher m = URL_IN_TEXT.matcher(text);
+        if (!m.find()) return null;
+        String url = m.group();
+        while (!url.isEmpty()) {
+            char last = url.charAt(url.length() - 1);
+            if (",.;!?".indexOf(last) >= 0) {
+                url = url.substring(0, url.length() - 1);
+            } else if (last == ')' && countChar(url, ')') > countChar(url, '(')) {
+                url = url.substring(0, url.length() - 1);
+            } else if (last == ']' && countChar(url, ']') > countChar(url, '[')) {
+                url = url.substring(0, url.length() - 1);
+            } else {
+                break;
+            }
+        }
+        return url.matches("(?i)https?://.+") ? url : null;
+    }
+
+    private static int countChar(String s, char target) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == target) n++;
+        }
+        return n;
+    }
+
+    /**
      * 从外面进来的东西：分享一段文本（挑出第一个网址）、或者把一个 EPUB 交给我们打开
      * （文件管理器的「打开方式」是 ACTION_VIEW，别的应用分享文件是 ACTION_SEND 带 EXTRA_STREAM）。
      * 书交给首页去导：解包、洗正文、存图都在网页那边，这儿只把地址带过去。
@@ -396,13 +439,18 @@ public class MainActivity extends ComponentActivity {
         Uri file = null;
         String action = intent == null ? null : intent.getAction();
         if (Intent.ACTION_VIEW.equals(action)) {
-            file = intent.getData();
+            Uri data = intent.getData();
+            String scheme = data == null ? null : data.getScheme();
+            if (scheme != null && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                url = data.toString();
+            } else {
+                file = data;
+            }
         } else if (Intent.ACTION_SEND.equals(action)) {
-            file = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            file = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri.class);
             String text = intent.getStringExtra(Intent.EXTRA_TEXT);
             if (file == null && text != null) {
-                Matcher m = URL_IN_TEXT.matcher(text);
-                if (m.find()) url = m.group();
+                url = extractSharedUrl(text);
             }
         }
         if (file != null && !isApp(file)) web.loadUrl(ROOT + "index.html?epub=" + Uri.encode(file.toString()));
@@ -433,6 +481,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (bridge != null) bridge.stopSpeaking();
         // 切到后台 = 页面不可见：阅读器据此结束当前的 session
         web.evaluateJavascript("window.__fsHost&&window.__fsHost.visibility(false)", null);
         web.onPause();
@@ -478,8 +527,16 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onDestroy() {
         main.removeCallbacks(silentUpdate);
-        bridge.shutdown();
-        web.destroy();
+        if (pendingFile != null) {
+            pendingFile.onReceiveValue(null);
+            pendingFile = null;
+        }
+        if (bridge != null) bridge.shutdown();
+        if (web != null) {
+            if (web.getParent() instanceof ViewGroup parent) parent.removeView(web);
+            web.removeJavascriptInterface("Native");
+            web.destroy();
+        }
         super.onDestroy();
     }
 }

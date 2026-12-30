@@ -16,12 +16,12 @@
     <header class="app-sidebar reading-header">
       <div class="app-heading"><button id="reading-back" class="icon-btn" aria-label="Back to reading home" title="Back to reading" hidden><span data-icon="back"></span></button><h1 id="app-page-title">Reading</h1></div>
       <nav aria-label="Main navigation">
-        <button data-tab="articles" class="tab active"><span data-icon="book"></span><span>Reading</span></button>
-        <button data-tab="words" class="tab"><span data-icon="words"></span><span>Vocabulary</span><span id="nav-word-count" class="nav-count"></span></button>
+        <button type="button" data-tab="articles" class="tab active"><span data-icon="book"></span><span>Reading</span></button>
+        <button type="button" data-tab="words" class="tab"><span data-icon="words"></span><span>Vocabulary</span><span id="nav-word-count" class="nav-count"></span></button>
         <a id="to-options" href="options.html" class="phone-nav-link" aria-label="Settings" title="Settings"><span data-icon="settings"></span><span>Settings</span></a>
       </nav>
     </header>
-    <div class="workspace-bar"><div class="breadcrumb"><span id="workspace-title">Reading</span></div><button id="show-books" class="icon-btn" aria-label="Open bookshelf" title="Bookshelf"><span data-icon="shelf"></span></button><button id="workspace-search" class="icon-btn" aria-expanded="false" aria-controls="article-tools" aria-label="Search articles" title="Search articles"><span data-icon="search"></span></button><button id="reading-statistics" class="icon-btn" aria-label="View reading statistics" title="Reading statistics"><span data-icon="chart"></span></button><button id="import-book" class="icon-btn" type="button" aria-label="Import EPUB" title="Import EPUB" hidden><span data-icon="plus"></span></button><button id="words-search" class="icon-btn" type="button" aria-expanded="false" aria-controls="word-tools" aria-label="Search vocabulary" title="Search vocabulary" hidden><span data-icon="search"></span></button><a id="words-chat" href="chat.html" class="icon-btn phone-chat-entry" aria-label="Practice vocabulary with AI" title="Practice vocabulary with AI" data-track="chat.open" hidden><span data-icon="chat"></span></a></div>
+    <div class="workspace-bar"><div class="breadcrumb"><span id="workspace-title">Reading</span></div><button id="show-books" class="icon-btn" type="button" aria-label="Open bookshelf" title="Bookshelf"><span data-icon="shelf"></span></button><button id="workspace-search" class="icon-btn" type="button" aria-expanded="false" aria-controls="article-tools" aria-label="Search articles" title="Search articles"><span data-icon="search"></span></button><button id="reading-statistics" class="icon-btn" type="button" aria-label="View reading statistics" title="Reading statistics"><span data-icon="chart"></span></button><button id="paste-article" class="icon-btn" type="button" aria-label="Paste article URL" title="Paste article URL"><span data-icon="plus"></span></button><button id="import-book" class="icon-btn" type="button" aria-label="Import EPUB" title="Import EPUB" hidden><span data-icon="plus"></span></button><button id="words-search" class="icon-btn" type="button" aria-expanded="false" aria-controls="word-tools" aria-label="Search vocabulary" title="Search vocabulary" hidden><span data-icon="search"></span></button><a id="words-chat" href="chat.html" class="icon-btn phone-chat-entry" aria-label="Practice vocabulary with AI" title="Practice vocabulary with AI" data-track="chat.open" hidden><span data-icon="chat"></span></a></div>
     <main id="main" class="dashboard-main">
 
 
@@ -39,7 +39,10 @@
           <button type="button" data-filter="reading" aria-pressed="false">In progress</button>
           <button type="button" data-filter="done" aria-pressed="false">Finished</button>
         </div>
-        <span id="article-summary" class="muted small"></span>
+        <div id="article-filter-bar" class="word-filter-bar" style="order: 2; flex: 1 1 100%; margin-top: 0">
+          <span id="article-summary" class="muted small" style="order: 0; flex: 1 1 auto"></span>
+          <button id="clear-article-filters" type="button" class="text-btn small" hidden>Clear filters</button>
+        </div>
         <!-- 搜索平时收成一个键：用得少，不该常年占着一整行。框在键的左边展开，键不挪位置，再点一下就收 -->
         <div id="search-box" class="search-box">
           <input id="q-article" type="search" placeholder="Search titles or domains" aria-label="Search titles or domains" autocomplete="off" inert />
@@ -76,10 +79,10 @@
 
     <!-- ---------------- 复习 ---------------- -->
     <section id="pane-review" class="pane" hidden>
-      <button id="review-back" class="text-btn"><span data-icon="back"></span>Back to vocabulary</button>
-      <div class="segbar">
-        <button class="seg active" data-queue="words">Vocabulary<span id="seg-words-n" class="n"></span></button>
-        <button class="seg" data-queue="articles">Articles <span id="seg-articles-n" class="n"></span></button>
+      <button id="review-back" type="button" class="text-btn"><span data-icon="back"></span><span id="review-back-label">Back to vocabulary</span></button>
+      <div class="segbar" role="group" aria-label="Review queue">
+        <button type="button" class="seg active" data-queue="words" aria-pressed="true">Vocabulary<span id="seg-words-n" class="n"></span></button>
+        <button type="button" class="seg" data-queue="articles" aria-pressed="false">Articles <span id="seg-articles-n" class="n"></span></button>
       </div>
       <div id="review-stats" class="statbar"></div>
       <div class="review-actions"><button id="review-undo" class="mini" type="button" hidden>Undo last rating</button><p id="review-action-status" class="muted small" role="status" aria-live="polite"></p></div>
@@ -99,14 +102,17 @@
           <option value="sentence">Sentence</option>
         </select>
       </div>
-      <p id="word-summary" class="muted small" role="status" hidden></p>
+      <div id="word-filter-bar" class="word-filter-bar" hidden>
+        <p id="word-summary" class="muted small" role="status" hidden></p>
+        <button id="clear-word-filters" type="button" class="text-btn small" hidden>Clear filters</button>
+      </div>
       </div>
       <div id="words" class="list"></div>
     </section>
 
     <section id="pane-stats" class="pane" hidden><div id="statistics"></div></section>
     <section id="pane-books" class="pane" hidden>
-      <p id="book-status" class="muted small" role="status"></p>
+      <p id="book-status" class="muted small" role="status" aria-live="polite"></p>
       <div id="book-empty" class="empty" hidden><p>Your bookshelf is empty.</p><button id="import-book-empty" type="button" class="primary" hidden>Import EPUB</button><p id="book-open-hint" class="muted small">Open an EPUB with Lectern to start reading.</p></div>
       <section id="book-section" aria-label="Books" hidden>
         <div id="book-list" class="list"></div>
@@ -114,9 +120,9 @@
 </section>
     </main>
     <dialog id="article-dialog" class="article-dialog" aria-labelledby="add-title">
-      <div class="dialog-heading"><h2 id="add-title" tabindex="-1" autofocus>Add an article</h2><button id="close-add" class="icon-btn" type="button" aria-label="Close add article" title="Close"><span data-icon="close"></span></button></div>
-      <form id="add" class="addrow"><input id="add-url" type="url" inputmode="url" placeholder="Paste article URL" aria-label="Article URL" autocomplete="off" required /><button id="add-go" type="submit" class="primary">Read</button></form>
-      <p id="add-hint" class="muted small" role="status" hidden></p>
+      <div class="dialog-heading"><h2 id="add-title">Add an article</h2><button id="close-add" class="icon-btn" type="button" aria-label="Close add article" title="Close"><span data-icon="close"></span></button></div>
+      <form id="add" class="addrow"><input id="add-url" type="url" inputmode="url" placeholder="Paste article URL" aria-label="Article URL" aria-describedby="add-hint" autocomplete="off" autofocus required /><button id="add-go" type="submit" class="primary">Read</button></form>
+      <p id="add-hint" class="muted small" role="status" aria-live="polite" hidden></p>
     </dialog>
 
     <script src="index.js"></script>

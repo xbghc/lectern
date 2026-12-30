@@ -51,4 +51,14 @@ export function setupExtensionLayout(): void {
   get("sync-settings").before(get("sec-llm"));
   get("sec-llm").dataset.navGroup = "Connections";
   delete get("sync-settings").dataset.navGroup;
+
+  const hashTargets: Record<string, string> = {
+    "#model": "sec-llm",
+    "#sync": "sync-settings",
+    "#translate": "sec-translate",
+  };
+  const targetId = hashTargets[location.hash];
+  if (targetId) {
+    requestAnimationFrame(() => document.getElementById(targetId)?.scrollIntoView?.({ block: "start" }));
+  }
 }

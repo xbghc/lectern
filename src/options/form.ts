@@ -72,7 +72,10 @@ let advancedEditor: AdvancedPreferencesEditor | null = null;
 
 /** Called only by the extension entry point; Android retains its existing controls. */
 export function enableAdvancedPreferences(): HTMLFieldSetElement {
-  advancedEditor ??= new AdvancedPreferencesEditor(renderStatus);
+  advancedEditor ??= new AdvancedPreferencesEditor(() => {
+    leaveConfirmed = false;
+    renderStatus();
+  });
   if (baseline) advancedEditor.setSettings(baseline);
   if (savedLlm) advancedEditor.setModel(savedLlm as LlmConfig);
   renderStatus();
@@ -156,6 +159,7 @@ let saving = false;
 let testing = false;
 let flashing: { msg: string; error: boolean } | null = null;
 let statusTimer: number | null = null;
+let leaveConfirmed = false;
 
 function preferencesReady(): boolean {
   return !!baseline && !!llmBaseline && (!advancedEditor || advancedEditor.ready);
@@ -197,8 +201,14 @@ function llmChangedCount(): number {
   return Object.keys(draft).filter(key => draft[key] !== llmBaseline![key]).length;
 }
 
-/** App 的设置页要在离开前问一声（见 app/options.ts）：WebView 不弹 beforeunload 的框。 */
+/** App 的设置页要在离开前问一声（见 app/options.ts）：一旦确认离开，紧接着触发的 beforeunload 不再二次弹窗。 */
 export const hasUnsavedChanges = (): boolean => changedCount() > 0;
+
+export function confirmLeaveWithoutSaving(): boolean {
+  if (changedCount() === 0 || leaveConfirmed) return true;
+  leaveConfirmed = confirm("You have unsaved changes. Leave without saving?");
+  return leaveConfirmed;
+}
 
 /** 状态栏一处两用：刚发生的事（存好了、填错了）优先，没有就报还有几项没保存。 */
 function renderStatus(): void {
@@ -253,6 +263,7 @@ function clearRuleErrors(): void {
 }
 
 function load(s: Settings): void {
+  leaveConfirmed = false;
   fill(s);
   baseline = collect();
   renderStatus();
@@ -260,18 +271,22 @@ function load(s: Settings): void {
 
 for (const input of Object.values(fields)) {
   input.addEventListener("input", () => {
+    leaveConfirmed = false;
     markThresholds("");
     clearRuleErrors();
     renderStatus();
   });
 }
 
-// 标签页一关，没保存的修改就没了，而且没有任何动静——问一声
+// 标签页一关，没保存的修改就没了，而且没有任何动静——问一声；App 侧已经确认过离开时不再重复拦第二次
 window.addEventListener("beforeunload", (e) => {
-  if (changedCount() === 0) return;
+  if (leaveConfirmed || changedCount() === 0) return;
   e.preventDefault();
   // Chrome 119 之前只认 returnValue
   e.returnValue = true;
+});
+window.addEventListener("pageshow", () => {
+  leaveConfirmed = false;
 });
 
 async function saveChanges(): Promise<boolean> {
@@ -377,6 +392,7 @@ revertBtn.addEventListener("click", () => {
 });
 
 $("reset").addEventListener("click", () => {
+  leaveConfirmed = false;
   // 两份名单是用户自己攒的数据，不是「参数」：恢复默认只动开关和阈值，不把名单清空
   const kept = collect();
   fill({
@@ -545,6 +561,7 @@ function syncQaApiKeyPlaceholder(): void {
 }
 // 上一次保存留下的提示（「先选一家」之类）在人动手改了之后就过时了
 $("provider").addEventListener("change", () => {
+  leaveConfirmed = false;
   $<HTMLDetailsElement>("model-advanced").open = picker.provider() === "custom";
   syncApiKeyPlaceholder();
   syncQaApiKeyPlaceholder();
@@ -552,6 +569,7 @@ $("provider").addEventListener("change", () => {
 });
 for (const input of Object.values(llmFields)) {
   for (const event of ["input", "change"]) input.addEventListener(event, () => {
+    leaveConfirmed = false;
     if (input === llmFields.baseUrl || input === llmFields.apiKey) {
       if (input === llmFields.baseUrl) syncApiKeyPlaceholder();
       syncQaApiKeyPlaceholder();
@@ -564,6 +582,7 @@ for (const input of Object.values(llmFields)) {
 }
 
 qaEnabledBox.addEventListener("change", () => {
+  leaveConfirmed = false;
   qaPanel.hidden = !qaEnabledBox.checked;
   if (qaEnabledBox.checked && !qaPicker.provider() && picker.provider()) {
     const qaSelect = $<HTMLSelectElement>("qa-provider");
@@ -579,6 +598,7 @@ qaEnabledBox.addEventListener("change", () => {
   renderStatus();
 });
 $("qa-provider").addEventListener("change", () => {
+  leaveConfirmed = false;
   $<HTMLDetailsElement>("qa-model-advanced").open = qaPicker.provider() === "custom";
   syncQaApiKeyPlaceholder();
   llmStatus.textContent = "";
@@ -586,6 +606,7 @@ $("qa-provider").addEventListener("change", () => {
 });
 for (const input of Object.values(qaFields)) {
   for (const event of ["input", "change"]) input.addEventListener(event, () => {
+    leaveConfirmed = false;
     if (input === qaFields.baseUrl) syncQaApiKeyPlaceholder();
     if (input === qaFields.thinking) qaDesiredThinking = normalizeThinkingMode(qaFields.thinking.value);
     if (input === qaFields.thinkingEffort) qaDesiredEffort = normalizeThinkingEffort(qaFields.thinkingEffort.value);
@@ -632,6 +653,7 @@ $("consent-agree").addEventListener("click", async () => {
 $("consent-revoke").addEventListener("click", () => void setConsent(null));
 
 function fillLlm(cfg: LoadedLlm): void {
+  leaveConfirmed = false;
   fillConsent(cfg.consentAt ?? null);
   savedProviders = {};
   for (const [id, p] of Object.entries(cfg.providers ?? {})) {

@@ -2,6 +2,7 @@
 <resources>
     <!-- 没有 AppCompat：整个界面都在 WebView 里，系统主题只管状态栏和窗口底色 -->
     <style name="Theme.Lectern" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorBackground">@color/paper</item>
         <item name="android:windowBackground">@color/paper</item>
         <item name="android:statusBarColor">@color/paper</item>
         <item name="android:navigationBarColor">@color/paper</item>

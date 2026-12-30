@@ -37,6 +37,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -48,7 +49,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,16 +87,15 @@ public class NativeBridge {
     private final MainActivity activity;
     private final WebView web;
     private final ExecutorService pool = Executors.newCachedThreadPool();
-    private final Map<String, HttpURLConnection> live = new ConcurrentHashMap<>();
+    private final Map<String, HttpCall> live = new ConcurrentHashMap<>();
     /** 打开着的 EPUB，按页面给的句柄索引。 */
     private final Map<String, OpenBook> books = new ConcurrentHashMap<>();
-    private final Set<String> aborted = ConcurrentHashMap.newKeySet();
     /** 升级包正在下。下载和「看看下好了没有」「拿去装」都得让着它。 */
     private final AtomicBoolean updateBusy = new AtomicBoolean();
     /** 页面武装的那个版本，见 updateArm。 */
     private volatile String armedUpdate;
     private TextRecognizer recognizer;
-    private boolean closed;
+    private volatile boolean closed;
 
     /**
      * 系统栏 / 刘海压在 WebView 上的那几条边，"上,右,下,左"，单位 CSS px。
@@ -120,7 +119,9 @@ public class NativeBridge {
 
     @JavascriptInterface
     public void captureStart(String id) {
+        if (closed) return;
         activity.runOnUiThread(() -> {
+            if (closed || activity.isFinishing() || activity.isDestroyed()) return;
             Bitmap bitmap = null;
             try {
                 int[] at = new int[2];
@@ -236,31 +237,68 @@ public class NativeBridge {
 
     /* ==================== HTTP ==================== */
 
+    /**
+     * 一次在途 HTTP 请求的状态槽，挂在 live[id] 上。
+     * 发起时同步入表、结束或取消时移除：这样既兜住「刚调 httpStart 就立刻 httpAbort」的竞态，
+     * 也保证「请求早已结束、页面收尾时再调 httpAbort」不会往任何集合里残留死 id。
+     */
+    private static final class HttpCall {
+        volatile boolean aborted;
+        volatile HttpURLConnection conn;
+
+        void attach(HttpURLConnection next) {
+            this.conn = next;
+            if (aborted && next != null) next.disconnect();
+        }
+    }
+
     @JavascriptInterface
     public void httpStart(String id, String url, String method, String headersJson, String body) {
-        pool.execute(() -> run(id, url, method, headersJson, body, true));
+        startHttp(id, url, method, headersJson, body, true);
     }
 
     @JavascriptInterface
     public void httpStartNoRedirect(String id, String url, String method, String headersJson, String body) {
-        pool.execute(() -> run(id, url, method, headersJson, body, false));
+        startHttp(id, url, method, headersJson, body, false);
+    }
+
+    private void startHttp(String id, String url, String method, String headersJson, String body, boolean followRedirects) {
+        if (closed || id == null) return;
+        HttpCall call = new HttpCall();
+        live.put(id, call);
+        try {
+            pool.execute(() -> run(id, call, url, method, headersJson, body, followRedirects));
+        } catch (Exception e) {
+            live.remove(id, call);
+        }
     }
 
     @JavascriptInterface
     public void httpAbort(String id) {
-        aborted.add(id);
-        HttpURLConnection c = live.get(id);
-        if (c != null) pool.execute(c::disconnect);
+        if (id == null) return;
+        HttpCall call = live.remove(id);
+        if (call == null) return;
+        call.aborted = true;
+        HttpURLConnection c = call.conn;
+        if (c != null) {
+            try {
+                pool.execute(c::disconnect);
+            } catch (Exception ignored) {
+                /* shutdown 阶段由 shutdown() 自己断开连接 */
+            }
+        }
     }
 
-    private void run(String id, String url, String method, String headersJson, String body, boolean followRedirects) {
+    private void run(String id, HttpCall call, String url, String method, String headersJson, String body, boolean followRedirects) {
         HttpURLConnection c = null;
         try {
+            if (call.aborted) return;
             URL target = new URL(url);
             JSONObject headers = headersJson == null ? new JSONObject() : new JSONObject(headersJson);
             int status;
             String statusText;
             for (int hop = 0; ; hop++) {
+                if (call.aborted) return;
                 String protocol = target.getProtocol();
                 if (!"https".equals(protocol) && !"http".equals(protocol)) {
                     error(id, "Only HTTP(S) URLs are supported");
@@ -277,7 +315,8 @@ public class NativeBridge {
                     String k = it.next();
                     c.setRequestProperty(k, headers.getString(k));
                 }
-                live.put(id, c);
+                call.attach(c);
+                if (call.aborted) return;
                 if (body != null && !body.isEmpty()) {
                     c.setDoOutput(true);
                     try (OutputStream os = c.getOutputStream()) {
@@ -295,52 +334,103 @@ public class NativeBridge {
                 if (!redirect || location == null || hop >= MAX_REDIRECTS) break;
                 target = new URL(target, location);
                 c.disconnect();
+                c = null;
+                call.attach(null);
                 // 303 以及 301/302 对 POST 的惯例：改成 GET
                 if (status == 303 || ((status == 301 || status == 302) && !"GET".equals(method))) {
                     method = "GET";
                     body = null;
                 }
             }
-            if (aborted.contains(id)) return;
+            if (call.aborted) return;
 
             JSONObject out = new JSONObject();
             for (Map.Entry<String, List<String>> e : c.getHeaderFields().entrySet()) {
-                if (e.getKey() == null) continue; // 状态行
-                out.put(e.getKey().toLowerCase(Locale.ROOT), String.join(", ", e.getValue()));
+                if (e.getKey() == null || e.getValue() == null) continue; // 状态行
+                String key = e.getKey().toLowerCase(Locale.ROOT);
+                String joined = String.join(", ", e.getValue());
+                out.put(key, out.has(key) ? out.getString(key) + ", " + joined : joined);
             }
             // 网页那边要按最终地址补全相对链接
             out.put("x-fs-final-url", c.getURL().toString());
             js("window.__fsHttp&&window.__fsHttp.head(" + JSONObject.quote(id) + "," + status + ","
                     + JSONObject.quote(statusText == null ? "" : statusText) + "," + JSONObject.quote(out.toString()) + ")");
 
-            InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
-            if (in != null) {
-                byte[] buf = new byte[CHUNK];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    if (aborted.contains(id)) break;
-                    js("window.__fsHttp&&window.__fsHttp.chunk(" + JSONObject.quote(id) + ","
-                            + JSONObject.quote(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)) + ")");
+            boolean streaming = isStreamingResponse(c, status, followRedirects);
+            try (InputStream in = openBodyStream(c, status)) {
+                if (in != null) {
+                    byte[] buf = new byte[CHUNK];
+                    int n;
+                    while ((n = readChunk(in, buf, streaming, call)) > 0) {
+                        if (call.aborted) break;
+                        js("window.__fsHttp&&window.__fsHttp.chunk(" + JSONObject.quote(id) + ","
+                                + JSONObject.quote(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)) + ")");
+                    }
                 }
-                in.close();
             }
-            if (!aborted.contains(id)) js("window.__fsHttp&&window.__fsHttp.end(" + JSONObject.quote(id) + ")");
+            if (!call.aborted) js("window.__fsHttp&&window.__fsHttp.end(" + JSONObject.quote(id) + ")");
         } catch (Exception e) {
-            if (!aborted.contains(id)) error(id, e.getClass().getSimpleName() + ": " + e.getMessage());
+            if (!call.aborted) error(id, e.getClass().getSimpleName() + ": " + e.getMessage());
         } finally {
-            live.remove(id);
-            aborted.remove(id);
+            live.remove(id, call);
+            call.conn = null;
             if (c != null) c.disconnect();
         }
+    }
+
+    /**
+     * 4xx/5xx 优先读 getErrorStream()；为空时尝试 getInputStream() 兜底，
+     * 并吞掉标准 HttpURLConnection 对无正文错误响应抛的 IOException，避免把合法的空 404 变成网络错误。
+     */
+    private static InputStream openBodyStream(HttpURLConnection c, int status) throws IOException {
+        if (status >= 400) {
+            InputStream err = c.getErrorStream();
+            if (err != null) return err;
+            try {
+                return c.getInputStream();
+            } catch (IOException ignored) {
+                return null;
+            }
+        }
+        return c.getInputStream();
+    }
+
+    /**
+     * SSE 流式响应必须读到多少就立刻往页面推（首字延迟敏感）；
+     * 普通网页 HTML、图片、JSON 则在缓冲区里攒满一块再跨线程调 evaluateJavascript，
+     * 避免 GZIPInputStream 每次只吐几百字节导致一篇网页触发几百次主线程桥接。
+     */
+    private static boolean isStreamingResponse(HttpURLConnection c, int status, boolean followRedirects) {
+        if (status < 200 || status >= 300) return false;
+        String ct = c.getContentType();
+        String lower = ct == null ? "" : ct.toLowerCase(Locale.ROOT);
+        if (lower.contains("event-stream") || lower.contains("x-ndjson")) return true;
+        // 兼容未规范标注 text/event-stream 的模型网关（模型请求一律走 !followRedirects，非流式返回 application/json）
+        return !followRedirects && !lower.contains("application/json");
+    }
+
+    private static int readChunk(InputStream in, byte[] buf, boolean streaming, HttpCall call) throws IOException {
+        if (streaming) return in.read(buf);
+        int total = 0;
+        while (total < buf.length) {
+            if (call != null && call.aborted) return total;
+            int n = in.read(buf, total, buf.length - total);
+            if (n < 0) break;
+            total += n;
+        }
+        return total == 0 ? -1 : total;
     }
 
     private void error(String id, String message) {
         js("window.__fsHttp&&window.__fsHttp.error(" + JSONObject.quote(id) + "," + JSONObject.quote(message) + ")");
     }
 
-    /** evaluateJavascript 只能在主线程调。 */
+    /** evaluateJavascript 只能在主线程调，且销毁之后绝不能再碰 WebView。 */
     private void js(String script) {
-        activity.runOnUiThread(() -> web.evaluateJavascript(script, null));
+        if (closed) return;
+        activity.runOnUiThread(() -> {
+            if (!closed && !activity.isDestroyed()) web.evaluateJavascript(script, null);
+        });
     }
 
     /* ==================== 电子书 ==================== */
@@ -370,6 +460,7 @@ public class NativeBridge {
 
     @JavascriptInterface
     public void epubPick(String id) {
+        if (closed) return;
         activity.pickEpub(id);
     }
 
@@ -381,15 +472,23 @@ public class NativeBridge {
 
     @JavascriptInterface
     public void epubOpen(String id, String uri) {
-        pool.execute(() -> openBook(id, uri));
+        if (closed) return;
+        try {
+            pool.execute(() -> openBook(id, uri));
+        } catch (Exception ignored) {
+            /* 正在销毁 */
+        }
     }
 
     private void openBook(String id, String uri) {
-        File copy = new File(booksDir(), id + ".epub");
+        File dir = booksDir();
+        if (books.isEmpty()) cleanStaleBooks(dir);
+        File copy = new File(dir, id + ".epub");
         try {
             // content:// 的流只能顺序读一遍，ZipFile 要的是随机存取，所以先原样拷进缓存目录，
             // 顺手把 SHA-256 算出来——它就是这本书的 id，同一个文件导第二次不会重来一遍。
-            booksDir().mkdirs();
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             long total = 0;
             try (InputStream in = activity.getContentResolver().openInputStream(Uri.parse(uri));
@@ -413,6 +512,12 @@ public class NativeBridge {
                 names.put(entry.getName());
             }
             closeBook(id); // 同一个句柄重来一次时先收拾干净
+            if (closed) {
+                zip.close();
+                //noinspection ResultOfMethodCallIgnored
+                copy.delete();
+                return;
+            }
             books.put(id, new OpenBook(zip, copy));
             StringBuilder hex = new StringBuilder();
             for (byte b : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
@@ -426,34 +531,44 @@ public class NativeBridge {
 
     @JavascriptInterface
     public void epubEntry(String id, String handle, String name) {
-        pool.execute(() -> {
-            OpenBook book = books.get(handle);
-            try {
-                if (book == null) throw new IllegalStateException("This book is closed");
-                ZipEntry entry = book.zip.getEntry(name);
-                if (entry == null) throw new IllegalStateException("Missing from book: " + name);
-                long read = 0;
-                try (InputStream in = book.zip.getInputStream(entry)) {
-                    byte[] buf = new byte[CHUNK];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        read += n;
-                        // 压缩包声称的大小不可信，边读边数
-                        if (read > MAX_ENTRY_BYTES) throw new IllegalStateException("Entry exceeds the size limit: " + name);
-                        js("window.__fsEpub&&window.__fsEpub.chunk(" + JSONObject.quote(id) + ","
-                                + JSONObject.quote(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)) + ")");
+        if (closed) return;
+        try {
+            pool.execute(() -> {
+                OpenBook book = books.get(handle);
+                try {
+                    if (book == null) throw new IllegalStateException("This book is closed");
+                    ZipEntry entry = book.zip.getEntry(name);
+                    if (entry == null) throw new IllegalStateException("Missing from book: " + name);
+                    long read = 0;
+                    try (InputStream in = book.zip.getInputStream(entry)) {
+                        byte[] buf = new byte[CHUNK];
+                        int n;
+                        while ((n = readChunk(in, buf, false, null)) > 0) {
+                            if (closed) return;
+                            read += n;
+                            // 压缩包声称的大小不可信，边读边数
+                            if (read > MAX_ENTRY_BYTES) throw new IllegalStateException("Entry exceeds the size limit: " + name);
+                            js("window.__fsEpub&&window.__fsEpub.chunk(" + JSONObject.quote(id) + ","
+                                    + JSONObject.quote(Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)) + ")");
+                        }
                     }
+                    js("window.__fsEpub&&window.__fsEpub.end(" + JSONObject.quote(id) + ")");
+                } catch (Exception e) {
+                    epubError(id, "Read failed: " + e.getMessage());
                 }
-                js("window.__fsEpub&&window.__fsEpub.end(" + JSONObject.quote(id) + ")");
-            } catch (Exception e) {
-                epubError(id, "Read failed: " + e.getMessage());
-            }
-        });
+            });
+        } catch (Exception ignored) {
+            /* 正在销毁 */
+        }
     }
 
     @JavascriptInterface
     public void epubClose(String handle) {
-        pool.execute(() -> closeBook(handle));
+        try {
+            pool.execute(() -> closeBook(handle));
+        } catch (Exception e) {
+            closeBook(handle);
+        }
     }
 
     /** 关掉句柄，连缓存目录里那份拷贝一起删掉：正文和图片这时已经进了页面的库。 */
@@ -468,6 +583,24 @@ public class NativeBridge {
         book.file.delete();
     }
 
+    /** 清理上次导入途中崩溃遗留的超过一小时的临时拷贝。 */
+    private static void cleanStaleBooks(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - 3_600_000L;
+        for (File f : files) {
+            if (f.isFile() && f.lastModified() < cutoff) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private static String safeFileName(String name) {
+        String clean = name == null ? "" : new File(name).getName().trim();
+        return clean.isEmpty() ? "export.json" : clean;
+    }
+
     private void epubError(String id, String message) {
         js("window.__fsEpub&&window.__fsEpub.error(" + JSONObject.quote(id) + "," + JSONObject.quote(message) + ")");
     }
@@ -477,25 +610,39 @@ public class NativeBridge {
     /** 写进系统「下载」目录。Android 10 起走 MediaStore，不需要任何权限。 */
     @JavascriptInterface
     public String saveFile(String name, String mime, String text) {
+        String safeName = safeFileName(name);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ContentValues v = new ContentValues();
-                v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                v.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
                 v.put(MediaStore.Downloads.MIME_TYPE, mime);
                 v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Lectern");
+                v.put(MediaStore.Downloads.IS_PENDING, 1);
                 Uri uri = activity.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
                 if (uri == null) throw new IllegalStateException("MediaStore rejected the write");
-                try (OutputStream os = activity.getContentResolver().openOutputStream(uri)) {
-                    if (os == null) throw new IllegalStateException("Could not open the output stream");
-                    os.write(text.getBytes(StandardCharsets.UTF_8));
+                try {
+                    try (OutputStream os = activity.getContentResolver().openOutputStream(uri)) {
+                        if (os == null) throw new IllegalStateException("Could not open the output stream");
+                        os.write(text.getBytes(StandardCharsets.UTF_8));
+                    }
+                    ContentValues ready = new ContentValues();
+                    ready.put(MediaStore.Downloads.IS_PENDING, 0);
+                    activity.getContentResolver().update(uri, ready, null, null);
+                } catch (Exception e) {
+                    try {
+                        activity.getContentResolver().delete(uri, null, null);
+                    } catch (Exception ignored) {
+                        /* 删除半截记录失败时不掩盖原始错误 */
+                    }
+                    throw e;
                 }
-                String msg = activity.getString(R.string.saved_to, name);
+                String msg = activity.getString(R.string.saved_to, safeName);
                 toast(msg);
                 return msg;
             }
             File dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
             if (dir == null) dir = activity.getFilesDir();
-            File f = new File(dir, name);
+            File f = new File(dir, safeName);
             try (FileOutputStream os = new FileOutputStream(f)) {
                 os.write(text.getBytes(StandardCharsets.UTF_8));
             }
@@ -512,11 +659,13 @@ public class NativeBridge {
     /** 走系统分享面板：发到电脑、存进网盘、发给自己的聊天窗口都从这里走。 */
     @JavascriptInterface
     public void shareFile(String name, String mime, String text) {
+        if (closed) return;
+        String safeName = safeFileName(name);
         try {
             File dir = new File(activity.getCacheDir(), "share");
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
-            File f = new File(dir, name);
+            File f = new File(dir, safeName);
             try (FileOutputStream os = new FileOutputStream(f)) {
                 os.write(text.getBytes(StandardCharsets.UTF_8));
             }
@@ -525,8 +674,11 @@ public class NativeBridge {
                     .setType(mime)
                     .putExtra(Intent.EXTRA_STREAM, uri)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            activity.runOnUiThread(() ->
-                    activity.startActivity(Intent.createChooser(send, activity.getString(R.string.share_title))));
+            activity.runOnUiThread(() -> {
+                if (!closed && !activity.isFinishing() && !activity.isDestroyed()) {
+                    activity.startActivity(Intent.createChooser(send, activity.getString(R.string.share_title)));
+                }
+            });
         } catch (Exception e) {
             toast(activity.getString(R.string.save_failed, e.getMessage()));
         }
@@ -553,15 +705,20 @@ public class NativeBridge {
      */
     @JavascriptInterface
     public void updateDownload(String url, long expectedBytes) {
+        if (closed) return;
         // 自动更新在首页悄悄下着的时候，人也可能在设置页手按一次：两个线程写同一个文件，出来的是个坏包
         if (!updateBusy.compareAndSet(false, true)) {
             js("window.__fsUpdate&&window.__fsUpdate.error(" + JSONObject.quote("A download is already in progress. Please wait.") + ")");
             return;
         }
-        pool.execute(() -> {
-            try { download(url, expectedBytes); }
-            finally { updateBusy.set(false); }
-        });
+        try {
+            pool.execute(() -> {
+                try { download(url, expectedBytes); }
+                finally { updateBusy.set(false); }
+            });
+        } catch (Exception e) {
+            updateBusy.set(false);
+        }
     }
 
     /* ---- 自动更新：下好之后不用人点的那一半，见 UpdateInstaller ---- */
@@ -612,13 +769,17 @@ public class NativeBridge {
     /** 人离开 App 几秒之后由 MainActivity 调过来。拷文件要时间，放到线程池里。 */
     void installArmedUpdate() {
         String version = armedUpdate;
-        if (version == null || updateBusy.get()) return;
-        pool.execute(() -> {
-            // 武装之后可能又过了很久：再核对一遍躺着的还是不是那个版本、现在还能不能静默装
-            if (!version.equals(UpdateInstaller.readyVersion(activity)) || !UpdateInstaller.canSilent(activity)) return;
-            armedUpdate = null;
-            UpdateInstaller.commitSilently(activity, updateApk(activity), version);
-        });
+        if (closed || version == null || updateBusy.get()) return;
+        try {
+            pool.execute(() -> {
+                // 武装之后可能又过了很久：再核对一遍躺着的还是不是那个版本、现在还能不能静默装
+                if (!version.equals(UpdateInstaller.readyVersion(activity)) || !UpdateInstaller.canSilent(activity)) return;
+                armedUpdate = null;
+                UpdateInstaller.commitSilently(activity, updateApk(activity), version);
+            });
+        } catch (Exception ignored) {
+            /* 正在销毁时留待下次启动再武装 */
+        }
     }
 
     /** 升级包的落点。MainActivity 恢复「刚才正等着装」时也要认得这个路径。 */
@@ -713,12 +874,15 @@ public class NativeBridge {
     /** 把下好的包交给系统安装器。装不装、什么时候装，从这儿起就是系统和用户的事了。 */
     @JavascriptInterface
     public void updateInstall() {
+        if (closed) return;
         File apk = updateApk(activity);
         if (!apk.isFile()) {
             toast(activity.getString(R.string.update_missing));
             return;
         }
-        activity.runOnUiThread(() -> activity.installUpdate(apk));
+        activity.runOnUiThread(() -> {
+            if (!closed && !activity.isFinishing() && !activity.isDestroyed()) activity.installUpdate(apk);
+        });
     }
 
     /* ==================== 朗读 ==================== */
@@ -726,12 +890,15 @@ public class NativeBridge {
     /** WebView 没有 Web Speech API，网页那边把 speechSynthesis 垫到这里。 */
     @JavascriptInterface
     public void speak(String text, String lang, float rate) {
+        if (closed) return;
         activity.runOnUiThread(() -> {
+            if (closed || activity.isDestroyed()) return;
             pendingSpeech = text;
             pendingLang = lang == null ? "en-US" : lang;
             pendingRate = rate <= 0 ? 1f : rate;
             if (tts == null) {
                 tts = new TextToSpeech(activity, status -> {
+                    if (closed) return;
                     ttsReady = status == TextToSpeech.SUCCESS;
                     if (ttsReady) activity.runOnUiThread(this::flushSpeech);
                 });
@@ -742,7 +909,7 @@ public class NativeBridge {
     }
 
     private void flushSpeech() {
-        if (tts == null || !ttsReady || pendingSpeech == null) return;
+        if (closed || tts == null || !ttsReady || pendingSpeech == null) return;
         tts.setLanguage(Locale.forLanguageTag(pendingLang));
         tts.setSpeechRate(pendingRate);
         tts.speak(pendingSpeech, TextToSpeech.QUEUE_FLUSH, null, "lectern");
@@ -762,7 +929,10 @@ public class NativeBridge {
     /** 网页处理完返回键（结算 session、等写入落盘）之后叫宿主真正回退。 */
     @JavascriptInterface
     public void navigateBack() {
-        activity.runOnUiThread(activity::goBack);
+        if (closed) return;
+        activity.runOnUiThread(() -> {
+            if (!closed && !activity.isDestroyed()) activity.goBack();
+        });
     }
 
     /* ==================== 全屏阅读 ==================== */
@@ -775,13 +945,17 @@ public class NativeBridge {
      */
     @JavascriptInterface
     public void setFullscreen(boolean hidden) {
-        activity.runOnUiThread(() -> activity.setFullscreen(hidden));
+        if (closed) return;
+        activity.runOnUiThread(() -> {
+            if (!closed && !activity.isDestroyed()) activity.setFullscreen(hidden);
+        });
     }
 
     /* ==================== 安全区 ==================== */
 
     /** 主线程调用。值没变就不推：转屏、软键盘、分屏都会重新派发一遍 insets。 */
     void setInsets(int top, int right, int bottom, int left, int ime, int imeViewport) {
+        if (closed || activity.isDestroyed()) return;
         final float density = activity.getResources().getDisplayMetrics().density;
         final String v = px(top, density) + "," + px(right, density)
                 + "," + px(bottom, density) + "," + px(left, density)
@@ -818,11 +992,32 @@ public class NativeBridge {
     }
 
     private void toast(String msg) {
-        activity.runOnUiThread(() -> Toast.makeText(activity, msg, Toast.LENGTH_LONG).show());
+        if (closed) return;
+        activity.runOnUiThread(() -> {
+            if (!closed && !activity.isDestroyed()) Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
+        });
     }
 
     synchronized void shutdown() {
         closed = true;
+        if (!live.isEmpty()) {
+            HttpCall[] active = live.values().toArray(new HttpCall[0]);
+            live.clear();
+            for (HttpCall call : active) call.aborted = true;
+            // disconnect 可能发 TLS close_notify，不能在主线程做
+            new Thread(() -> {
+                for (HttpCall call : active) {
+                    HttpURLConnection c = call.conn;
+                    if (c != null) {
+                        try {
+                            c.disconnect();
+                        } catch (Exception ignored) {
+                            /* 连接已关闭 */
+                        }
+                    }
+                }
+            }, "lectern-http-close").start();
+        }
         for (String handle : books.keySet().toArray(new String[0])) closeBook(handle);
         if (recognizer != null) {
             recognizer.close();

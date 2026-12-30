@@ -1,19 +1,23 @@
 import "./boot.ts";
+import { go, navigation } from "./boot.ts";
 import { setupSettingsLayout } from "./settingsLayout.ts";
-import { fetchLog, hasUnsavedChanges } from "../options/form.ts";
+import { confirmLeaveWithoutSaving, fetchLog } from "../options/form.ts";
 import { hostHooks, native } from "./native.ts";
 import { reasonOf } from "../lib/reason.ts";
 import { icon } from "../ui/icons.ts";
-import type { Update } from "../lib/update.ts";
+import { isNewer, type Update } from "../lib/update.ts";
 import {
   RELEASES_PAGE,
   autoCheckEnabled,
   autoInstallEnabled,
+  cachedUpdate,
   canSelfUpdate,
   checkForUpdate,
   currentVersion,
   downloadAndInstall,
+  formatMb,
   isDebugBuild,
+  isSkipped,
   lastFailure,
   markChecked,
   readyVersion,
@@ -40,18 +44,25 @@ for (const [name, href, glyph] of [["Reading", "index.html#articles", "book"], [
   const link = document.createElement("a"); link.href = href;
   const label = document.createElement("span"); label.textContent = name;
   link.append(icon(glyph), label);
-  if (name === "Settings") { link.className = "active"; link.setAttribute("aria-current", "page"); link.addEventListener("click", e => e.preventDefault()); }
-  else link.addEventListener("click", e => { if (!leaveAnyway()) e.preventDefault(); });
+  if (name === "Settings") {
+    link.className = "active";
+    link.setAttribute("aria-current", "page");
+    link.addEventListener("click", e => {
+      e.preventDefault();
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      try { window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" }); } catch { window.scrollTo?.(0, 0); }
+    });
+  }
+  else link.addEventListener("click", e => { e.preventDefault(); void go(href); });
   bar.append(link);
 }
 document.body.append(bar);
 
 /*
- * 带着没保存的修改离开要问一声。扩展里靠 beforeunload，WebView 不弹那个框，两条退路都得自己拦：
- * 底部导航，和系统的返回键（宿主先来问 beforeBack，回 true 表示这一下我接了、别退）。
+ * 带着没保存的修改离开要问一声，并且只问一次：这儿确认过之后，form.ts 的 beforeunload 不再二次拦截。
  */
-const leaveAnyway = (): boolean => !hasUnsavedChanges() || confirm("You have unsaved changes. Leave without saving?");
-hostHooks.beforeBack = () => !leaveAnyway();
+navigation.canLeave = confirmLeaveWithoutSaving;
+hostHooks.beforeBack = () => !confirmLeaveWithoutSaving();
 
 const bridge = native();
 const stamp = (): string => new Date().toISOString().slice(0, 10);
@@ -91,8 +102,6 @@ addShare("export", "Share exported data…", () => `lectern-${stamp()}.json`, ()
 addShare("log-download", "Share logs…", () => `lectern-llm-log-${stamp()}.json`, fetchLog);
 
 /* ==================== 更新 ==================== */
-
-const mb = (n: number): string => `${(n / 1048576).toFixed(1)} MB`;
 
 /**
  * 页面末尾那个「更新」。不在宿主里（用普通浏览器打开 www/ 调试）时整块不出现——
@@ -164,12 +173,13 @@ function addUpdateSection(): void {
   skipBtn.hidden = true;
   const status = document.createElement("span");
   status.className = "muted small";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
   const failed = lastFailure();
-  const ready = readyVersion();
-  status.textContent = `Current version: ${currentVersion()}`
-    + (ready ? `, ${ready} downloaded` : "")
+  const failureNote = failed?.message
     // 自动安装是在人不在的时候做的，没成的话这儿是唯一看得见原因的地方
-    + (failed?.message ? `; last automatic installation${failed.version ? ` ${failed.version}` : ""} failed: ${failed.message}` : "");
+    ? `; last automatic installation${failed.version ? ` ${failed.version}` : ""} failed: ${failed.message}`
+    : "";
   row.append(checkBtn, installBtn, skipBtn, status);
   box.append(row);
 
@@ -209,19 +219,42 @@ function addUpdateSection(): void {
   box.append(linkLine);
 
   let found: Update | null = null;
+  let skippedReady = false;
 
   const show = (update: Update | null): void => {
     found = update;
-    installBtn.hidden = !update || debug || !selfUpdate;
-    skipBtn.hidden = !update;
+    const ready = skippedReady ? "" : readyVersion();
+    const readyOnly = !update && ready !== "" && !isSkipped(ready);
+    const alreadyDownloaded = Boolean(ready && (!update || ready === update.version));
+    installBtn.hidden = (!update && !readyOnly) || debug || !selfUpdate;
+    installBtn.textContent = alreadyDownloaded ? "Install" : "Download and install";
+    skipBtn.hidden = !update && !readyOnly;
     notes.hidden = !update?.notes;
     notes.textContent = update?.notes ?? "";
   };
+
+  const initialReady = readyVersion();
+  const initialCached = cachedUpdate();
+  const actionableCached = initialCached && !isSkipped(initialCached.version) && (!initialReady || !isNewer(initialReady, initialCached.version))
+    ? initialCached
+    : null;
+  show(actionableCached);
+  if (actionableCached) {
+    status.textContent = (initialReady === actionableCached.version
+      ? `New version ${actionableCached.version} downloaded; current version: ${currentVersion()}`
+      : `New version available: ${actionableCached.version} (${formatMb(actionableCached.apk.size)}); current version: ${currentVersion()}`)
+      + failureNote;
+  } else {
+    status.textContent = `Current version: ${currentVersion()}`
+      + (initialReady && !isSkipped(initialReady) ? `, ${initialReady} downloaded` : "")
+      + failureNote;
+  }
 
   checkBtn.addEventListener("click", () => {
     void (async () => {
       checkBtn.disabled = true;
       status.textContent = "Checking…";
+      skippedReady = false;
       show(null);
       try {
         markChecked();
@@ -231,7 +264,7 @@ function addUpdateSection(): void {
           return;
         }
         show(update);
-        status.textContent = `New version available: ${update.version} (${mb(update.apk.size)}); current version: ${currentVersion()}`;
+        status.textContent = `New version available: ${update.version} (${formatMb(update.apk.size)}); current version: ${currentVersion()}`;
       } catch (err) {
         status.textContent = `Update check failed: ${err instanceof Error ? err.message : String(err)}`;
       } finally {
@@ -242,7 +275,12 @@ function addUpdateSection(): void {
 
   installBtn.addEventListener("click", () => {
     const update = found;
-    if (!update) return;
+    if (!update) {
+      if (!readyVersion()) return;
+      native()?.updateInstall?.();
+      status.textContent = "Follow Android's prompts to install.";
+      return;
+    }
     void (async () => {
       installBtn.disabled = true;
       checkBtn.disabled = true;
@@ -251,31 +289,35 @@ function addUpdateSection(): void {
         await downloadAndInstall(update, (received, total) => {
           // 对方没报长度时 total 是 0，只报已下多少
           status.textContent = total
-            ? `Downloading ${mb(received)} / ${mb(total)}`
-            : `Downloading ${mb(received)}`;
+            ? `Downloading ${formatMb(received)} / ${formatMb(total)}`
+            : `Downloading ${formatMb(received)}`;
         });
+        installBtn.textContent = "Install";
         status.textContent = "Downloaded. Follow Android's prompts to install.";
       } catch (err) {
         status.textContent = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
-        installBtn.disabled = false;
       } finally {
+        installBtn.disabled = false;
         checkBtn.disabled = false;
       }
     })();
   });
 
   skipBtn.addEventListener("click", () => {
-    if (found) skipVersion(found.version);
+    const version = found?.version || readyVersion();
+    if (version) skipVersion(version);
+    native()?.updateArm?.("");
+    skippedReady = true;
     status.textContent = "This version will be skipped. You will still be notified about the next release.";
     show(null);
   });
 
   document.body.append(box);
 
-  // 从首页那条提示点进来的：直接滚到这儿，并且顺手查一次
+  // 从外部直达更新分区：还没有现成可装版本时才顺手查一次，已有的直接留给人点安装
   if (location.hash === "#update") {
-    box.scrollIntoView({ block: "center" });
-    checkBtn.click();
+    box.scrollIntoView?.({ block: "center" });
+    if (installBtn.hidden) checkBtn.click();
   }
 }
 

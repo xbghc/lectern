@@ -312,6 +312,8 @@ test('options form tracks unsaved changes, keeps blacklists on reset, and only t
 
   const app = open('appOptions');
   try {
+    assert.equal(app.dom.window.document.getElementById('savebar').hidden, true, 'mobile savebar starts hidden on frame 0');
+    assert.equal(app.dom.window.document.getElementById('save').disabled, true, 'mobile save starts disabled on frame 0');
     await settle();
     const { document, chrome, Event } = app.dom.window;
     assert.equal(document.querySelector('.section-nav'), null);

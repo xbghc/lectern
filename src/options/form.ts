@@ -894,6 +894,7 @@ async function loadLlm(): Promise<void> {
     : "No model requests yet.";
 }
 
+renderStatus();
 void loadLlm().catch(() => {
   llmStatus.textContent = "Could not load model settings. Reload this page to try again.";
   flash(llmStatus.textContent, true);

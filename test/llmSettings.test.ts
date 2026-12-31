@@ -50,7 +50,9 @@ test("设置页与后台共同保护原 Key 和同意状态：保存失败不测
     assert.equal(doc.getElementById("consent-state")!.hidden, !expected);
   };
   try {
+    assert.equal(doc.getElementById("savebar")!.hidden, true, "首屏未加载完设置前隐藏保存栏，避免闪烁");
     await import("../src/options/form.ts");
+    assert.equal(doc.getElementById("savebar")!.hidden, true, "异步读取返回前保持隐藏保存栏");
     await tick();
     assert.equal((doc.getElementById("apiKey") as HTMLInputElement).value, "", "原密钥不回显到设置页");
     input("baseUrl", "HTTPS://MODEL.EXAMPLE:443/v2");

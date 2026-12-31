@@ -1,5 +1,5 @@
 import type { TranslationInputTiming } from "../../lib/translationDiagnostics.ts";
-import { hasHan } from "../../lib/lang.ts";
+import { hasHan, segmentHanWordAt } from "../../lib/lang.ts";
 
 /** App 正文的点词 / 双击整句；扩展仍使用原生划词。 */
 const DOUBLE_TAP_MS = 150;
@@ -63,19 +63,26 @@ export function textRangeAtPoint(root: HTMLElement, x: number, y: number, kind: 
   if (at < 0) return null;
   let start = -1;
   let end = -1;
+  const lineStart = text.lastIndexOf("\n", at - 1) + 1;
+  const nextLine = text.indexOf("\n", at);
+  const line = text.slice(lineStart, nextLine < 0 ? text.length : nextLine);
   if (kind === "word") {
-    // 文言词多为单字；用现代汉语分词或连续字母正则会把一句古文当成一个词。
-    for (const match of text.matchAll(/\p{Script=Han}|[\p{Script=Latin}\p{N}]+(?:['’\-][\p{Script=Latin}\p{N}]+)*/gu)) {
-      if (match.index <= at && at < match.index + match[0].length) {
-        start = match.index;
-        end = start + match[0].length;
-        break;
+    const clickedCp = text.codePointAt(at);
+    const clickedChar = clickedCp !== undefined ? String.fromCodePoint(clickedCp) : "";
+    if (/\p{Script=Han}/u.test(clickedChar)) {
+      const span = segmentHanWordAt(line, at - lineStart);
+      start = lineStart + span.start;
+      end = lineStart + span.end;
+    } else {
+      for (const match of text.matchAll(/[\p{Script=Latin}\p{N}]+(?:['’\-][\p{Script=Latin}\p{N}]+)*/gu)) {
+        if (match.index <= at && at < match.index + match[0].length) {
+          start = match.index;
+          end = start + match[0].length;
+          break;
+        }
       }
     }
   } else {
-    const lineStart = text.lastIndexOf("\n", at - 1) + 1;
-    const nextLine = text.indexOf("\n", at);
-    const line = text.slice(lineStart, nextLine < 0 ? text.length : nextLine);
     for (const segment of new Intl.Segmenter(hasHan(line) ? "zh" : "en", { granularity: "sentence" }).segment(line)) {
       if (lineStart + segment.index <= at && at < lineStart + segment.index + segment.segment.length) {
         start = lineStart + segment.index;

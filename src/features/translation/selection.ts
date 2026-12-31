@@ -5,6 +5,7 @@ import type {
   OcrReply,
   PartialTranslation,
   Snippet,
+  SnippetKind,
   TranslateReply,
   TranslateRequest,
 } from "../../types.ts";
@@ -121,6 +122,11 @@ export class SelectionTranslator {
   private anchor: { range: Range | null; rect: DOMRect; x: number; y: number } | null = null;
   /** 排着的那一帧跟随检查，见 queueFollow。 */
   private followFrame: number | null = null;
+  /** 多字汉字选区的「整词 / 单字」快切组。 */
+  private unitGroup: { items: Array<{ label: string; range: Range; kind: SnippetKind }>; active: number } | null = null;
+  /** 阅读器内长按拖选后的轻量悬浮「释义」胶囊宿主。 */
+  private selectionActionHost: HTMLElement | null = null;
+  private selectionActionBtn: HTMLButtonElement | null = null;
 
   constructor(deps: SelectionDeps) {
     this.deps = deps;
@@ -129,6 +135,7 @@ export class SelectionTranslator {
       onClose: () => { this.dismiss(); if (this.deps.tapRoot) { this.deps.tapRoot.tabIndex = -1; this.deps.tapRoot.focus({ preventScroll: true }); } },
       onConfirm: () => void this.runPending(),
       onOpenOptions: () => this.deps.openOptions(),
+      onSelectUnit: (index) => this.selectUnit(index),
       onAsk: (question) => void this.runAsk(question),
       onPositioned: box => this.trace?.positioned(box, () => this.popover.scrollShift()),
       onTypingDone: () => this.trace?.typed(),
@@ -151,7 +158,16 @@ export class SelectionTranslator {
         this.dismiss();
         return true;
       });
-      this.detach.push(() => { this.taps?.stop(); this.taps = null; });
+      const win = window as Window & { __lecternExplainSelection?: () => boolean };
+      const explainHook = (): boolean => this.explainCurrentSelection();
+      win.__lecternExplainSelection = explainHook;
+      on(document, "selectionchange", () => this.syncTapRootSelectionAction());
+      this.detach.push(() => {
+        this.taps?.stop();
+        this.taps = null;
+        this.hideSelectionAction();
+        if (win.__lecternExplainSelection === explainHook) delete win.__lecternExplainSelection;
+      });
       return;
     }
 
@@ -200,6 +216,7 @@ export class SelectionTranslator {
       if (e.button !== 0 || onRootScrollbar(e)) return;
       // 正文里的轻点归 taps 管：浮层开着时那一下负责关（见 bindTapTranslation 的 dismiss），关着时才点词。
       // 触摸合成的 mousedown 在抬指之后才到，这里再关一次，就会把刚发起的翻译掐掉。
+      if (this.selectionActionHost && e.composedPath().includes(this.selectionActionHost)) return;
       if (this.deps.tapRoot && e.composedPath().includes(this.deps.tapRoot)) return;
       this.dismiss();
       this.gestureStarted = performance.now();
@@ -309,6 +326,8 @@ export class SelectionTranslator {
     this.inflight?.abort();
     this.inflight = null;
     this.anchor = null;
+    this.unitGroup = null;
+    this.hideSelectionAction();
     if (this.followFrame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.followFrame);
     this.followFrame = null;
     this.popover.hide();
@@ -398,7 +417,117 @@ export class SelectionTranslator {
       { ...(this.inputTiming ?? { source: "mouse", started: now, committed: now }), resolved: now, debounceEnded: now });
   }
 
-  private evaluateRange(range: Range, kind?: TapKind, input?: TranslationInputTiming): void {
+  private selectUnit(index: number): void {
+    const group = this.unitGroup;
+    const item = group?.items[index];
+    if (!group || !item || group.active === index) return;
+    group.active = index;
+    const now = performance.now();
+    this.warm();
+    this.evaluateRange(
+      item.range,
+      item.kind,
+      { source: "tap", started: now, committed: now, resolved: now, debounceEnded: now },
+      true,
+    );
+  }
+
+  private syncTapRootSelectionAction(): void {
+    const tapRoot = this.deps.tapRoot;
+    if (!tapRoot || !tapRoot.isConnected) {
+      this.hideSelectionAction();
+      return;
+    }
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || isEditable(sel.anchorNode) || this.popover.holdsSelection()) {
+      this.hideSelectionAction();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!tapRoot.contains(range.commonAncestorContainer)) {
+      this.hideSelectionAction();
+      return;
+    }
+    const verdict = judgeSelection(range.toString(), this.deps.settings());
+    if (!verdict.ok) {
+      this.hideSelectionAction();
+      return;
+    }
+    this.showSelectionAction(verdict.text);
+  }
+
+  private showSelectionAction(text: string): void {
+    if (!this.selectionActionHost) {
+      const host = document.createElement("div");
+      host.id = "lectern-selection-action";
+      host.style.cssText = "all:initial;position:fixed;left:50%;bottom:calc(22px + max(env(safe-area-inset-bottom, 0px), var(--inset-bottom, 0px)));transform:translateX(-50%);z-index:2147483646;pointer-events:auto;";
+      const shadow = host.attachShadow({ mode: "open" });
+      const style = document.createElement("style");
+      style.textContent = `
+        button {
+          display: inline-flex; align-items: center; gap: 6px;
+          min-height: 40px; padding: 8px 16px; border-radius: 999px;
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          background: #18181b; color: #fafafa;
+          box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+          font: 600 13.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+          cursor: pointer; white-space: nowrap;
+          -webkit-tap-highlight-color: transparent;
+          user-select: none; -webkit-user-select: none;
+        }
+        button:active { transform: scale(0.97); }
+        @media (prefers-color-scheme: dark) {
+          button { background: #fafafa; color: #09090b; border-color: rgba(0, 0, 0, 0.12); }
+        }
+      `;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const keepSelection = (e: Event): void => { e.preventDefault(); e.stopPropagation(); };
+      btn.addEventListener("pointerdown", keepSelection);
+      btn.addEventListener("mousedown", keepSelection);
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.explainCurrentSelection();
+      });
+      shadow.append(style, btn);
+      document.documentElement.appendChild(host);
+      this.selectionActionHost = host;
+      this.selectionActionBtn = btn;
+    }
+    const chars = [...text];
+    const preview = chars.length <= 6 ? ` “${text}”` : "";
+    if (this.selectionActionBtn) {
+      this.selectionActionBtn.textContent = `Explain${preview}`;
+      this.selectionActionBtn.setAttribute("aria-label", `Explain selected text: ${text.slice(0, 40)}`);
+    }
+  }
+
+  private hideSelectionAction(): void {
+    this.selectionActionHost?.remove();
+    this.selectionActionHost = null;
+    this.selectionActionBtn = null;
+  }
+
+  /** 将阅读器中用户长按拖选的原生选区送入释义面板，并收起原生选区把手。 */
+  explainCurrentSelection(): boolean {
+    const tapRoot = this.deps.tapRoot;
+    const sel = document.getSelection();
+    if (!tapRoot || !sel || sel.isCollapsed || sel.rangeCount === 0 || isEditable(sel.anchorNode) || this.popover.holdsSelection()) {
+      return false;
+    }
+    const liveRange = sel.getRangeAt(0);
+    if (!tapRoot.contains(liveRange.commonAncestorContainer)) return false;
+    const range = liveRange.cloneRange();
+    sel.removeAllRanges();
+    this.hideSelectionAction();
+    const now = performance.now();
+    this.warm();
+    this.evaluateRange(range, undefined, { source: "touch-selection", started: now, committed: now, resolved: now, debounceEnded: now });
+    return true;
+  }
+
+  private evaluateRange(range: Range, kind?: TapKind | SnippetKind, input?: TranslationInputTiming, keepUnits = false): void {
     const settings = this.deps.settings();
     // 明确点词也允许 I / a；双击的短句始终按句子记录，不生成词组复习卡。
     const verdict = judgeSelection(range.toString(), kind ? { ...settings, minSelectionChars: 1 } : settings);
@@ -407,14 +536,40 @@ export class SelectionTranslator {
       return;
     }
 
-    const rect = range.getBoundingClientRect();
+    const rawRect = range.getBoundingClientRect();
+    const rect = rawRect.width === 0 && rawRect.height === 0 && keepUnits && this.anchor
+      ? this.anchor.rect
+      : rawRect;
     if (rect.width === 0 && rect.height === 0) return;
 
-    this.dismiss();
+    const effectiveKind: SnippetKind = kind === "sentence"
+      ? "sentence"
+      : verdict.kind === "phrase" && kind === "word"
+        ? "phrase"
+        : (kind ?? verdict.kind);
+
+    if (keepUnits) {
+      this.trace?.finish("cancelled", "Switched word or character unit");
+      this.trace = null;
+      this.pending = null;
+      this.answered = null;
+      this.turns = [];
+      this.seq += 1;
+      this.inflight?.abort();
+      this.inflight = null;
+    } else {
+      this.dismiss();
+      const items = kind !== "sentence" ? buildHanUnitGroup(range, verdict.text, effectiveKind) : [];
+      this.unitGroup = items.length > 1 ? { items, active: 0 } : null;
+    }
+    this.popover.setUnits(
+      this.unitGroup ? this.unitGroup.items.map((u, idx) => ({ label: u.label, active: idx === this.unitGroup!.active })) : [],
+    );
+
     this.anchor = { range: range.cloneRange(), rect, x: window.scrollX, y: window.scrollY };
     const now = performance.now();
     this.trace = new TranslationTraceRecorder(input ?? { source: "mouse", started: now, committed: now, debounceEnded: now },
-      verdict.text, kind ?? verdict.kind, log => this.deps.recordTrace?.(log));
+      verdict.text, effectiveKind, log => this.deps.recordTrace?.(log));
 
     const req: TranslateRequest = {
       articleId: this.deps.articleId,
@@ -422,7 +577,7 @@ export class SelectionTranslator {
       articleTitle: this.deps.articleTitle,
       text: verdict.text,
       context: this.deps.contextOf(range, settings.contextChars),
-      kind: kind ?? verdict.kind,
+      kind: effectiveKind,
       explainVocab: settings.explainVocab,
     };
     this.pending = { rect, req };
@@ -559,6 +714,56 @@ function isEditable(node: Node | null): boolean {
   if (!el) return false;
   if (el.closest("input, textarea")) return true;
   return el.closest('[contenteditable]:not([contenteditable="false"])') !== null;
+}
+
+const SINGLE_HAN_CHAR = /^\p{Script=Han}$/u;
+
+/** 为 2–4 字纯汉字选区提取「整词 + 各单字」子 Range，支持跨内联标签与原地切换单字释义。 */
+function buildHanUnitGroup(range: Range, fullText: string, fullKind: SnippetKind): Array<{ label: string; range: Range; kind: SnippetKind }> {
+  const chars = [...fullText];
+  if (chars.length < 2 || chars.length > 4 || !chars.every((c) => SINGLE_HAN_CHAR.test(c))) return [];
+  const doc = range.startContainer.ownerDocument;
+  if (!doc) return [];
+  const textNodes: Text[] = [];
+  if (range.commonAncestorContainer.nodeType === 3) {
+    textNodes.push(range.commonAncestorContainer as Text);
+  } else {
+    const walker = doc.createTreeWalker(range.commonAncestorContainer, 4 /* SHOW_TEXT */);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (range.intersectsNode(node)) textNodes.push(node as Text);
+    }
+  }
+  const charRanges: Array<{ ch: string; range: Range }> = [];
+  for (const node of textNodes) {
+    const raw = node.textContent ?? "";
+    const from = node === range.startContainer ? range.startOffset : 0;
+    const to = node === range.endContainer ? range.endOffset : raw.length;
+    for (let i = from; i < to;) {
+      const cp = raw.codePointAt(i);
+      if (cp === undefined) break;
+      const ch = String.fromCodePoint(cp);
+      const next = i + ch.length;
+      if (SINGLE_HAN_CHAR.test(ch)) {
+        const sub = doc.createRange();
+        sub.setStart(node, i);
+        sub.setEnd(node, next);
+        charRanges.push({ ch, range: sub });
+      }
+      i = next;
+    }
+  }
+  if (charRanges.map((x) => x.ch).join("") !== fullText) return [];
+  const items: Array<{ label: string; range: Range; kind: SnippetKind }> = [
+    { label: fullText, range: range.cloneRange(), kind: fullKind },
+  ];
+  const seen = new Set<string>([fullText]);
+  for (const { ch, range: subRange } of charRanges) {
+    if (seen.has(ch)) continue;
+    seen.add(ch);
+    items.push({ label: ch, range: subRange, kind: "word" });
+  }
+  return items.length > 1 ? items : [];
 }
 
 /**

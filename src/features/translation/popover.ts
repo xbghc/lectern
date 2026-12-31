@@ -84,6 +84,15 @@ button:focus-visible, input:focus-visible, [tabindex="0"]:focus-visible { outlin
   color: #71717a; font-size: 11.5px;
   font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
 }
+.units { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
+.units:empty { display: none; }
+button.unit-chip {
+  padding: 3px 10px; border-radius: 999px; font-size: 12.5px; line-height: 1.35;
+  border: 1px solid #e4e4e7; background: #f4f4f5; color: #3f3f46;
+}
+button.unit-chip.is-active {
+  background: #18181b; color: #ffffff; border-color: #18181b; font-weight: 600;
+}
 .tr { font-size: 16px; margin: 3px 0 6px; }
 .note { color: #3f3f46; font-size: 13px; line-height: 1.85; }
 .ctx { margin-top: 10px; padding-top: 8px; border-top: 1px solid #f4f4f5; display: flex; gap: 7px; flex-wrap: wrap; }
@@ -189,6 +198,7 @@ button:active { background: #f4f4f5; border-color: #18181b; color: #18181b; }
   /* :host { all: initial } 把它一并复位了，页面 body 上那条到不了这里 */
   .box { -webkit-tap-highlight-color: transparent; }
   button { font-size: 13px; padding: 9px 14px; }
+  button.unit-chip { min-height: 32px; padding: 4px 12px; font-size: 13.5px; }
   .iconbtn { padding: 6px 10px; font-size: 17px; }
   .ctx, .askbar { gap: 8px; }
   /* 16px 起，WebView 才不会在聚焦时把整页放大 */
@@ -210,6 +220,8 @@ button:active { background: #f4f4f5; border-color: #18181b; color: #18181b; }
   .usage::before { color: #a1a1aa; }
   .ctx, .vocab, .ask { border-top-color: #27272a; }
   button { background: #09090b; color: #d4d4d8; border-color: #3f3f46; }
+  button.unit-chip { background: #27272a; color: #d4d4d8; border-color: #3f3f46; }
+  button.unit-chip.is-active { background: #fafafa; color: #09090b; border-color: #fafafa; }
   @media (hover: hover) { button:hover { background: #27272a; color: #fafafa; border-color: #fafafa; } }
   .qin { background: #09090b; color: #fafafa; border-color: #3f3f46; }
   .qin:focus { border-color: #fafafa; }
@@ -262,6 +274,29 @@ button:active { background: #f4f4f5; border-color: #18181b; color: #18181b; }
   .reader-sheet .qin { background:var(--reader-sheet-input-bg, #09090b); color:var(--reader-sheet-fg, #fafafa); border-color:var(--reader-sheet-border, #3f3f46); }
   .reader-sheet .qin:focus { border-color:var(--reader-sheet-primary, #fafafa); }
   .reader-sheet .err { color:var(--reader-sheet-err, #facc15); }
+}
+.reader-sheet button.unit-chip {
+  min-height:34px; padding:4px 13px; border-radius:999px; font-size:14px;
+  background:var(--reader-sheet-wash, #f4f4f5);
+  color:var(--reader-sheet-soft-fg, #3f3f46);
+  border-color:var(--reader-sheet-border, #e4e4e7);
+}
+.reader-sheet button.unit-chip.is-active {
+  background:var(--reader-sheet-fg, #18181b);
+  color:var(--reader-sheet-bg, #ffffff);
+  border-color:var(--reader-sheet-fg, #18181b);
+}
+@media (prefers-color-scheme: dark) {
+  .reader-sheet button.unit-chip {
+    background:var(--reader-sheet-wash, #27272a);
+    color:var(--reader-sheet-soft-fg, #d4d4d8);
+    border-color:var(--reader-sheet-border, #3f3f46);
+  }
+  .reader-sheet button.unit-chip.is-active {
+    background:var(--reader-sheet-fg, #fafafa);
+    color:var(--reader-sheet-bg, #18181b);
+    border-color:var(--reader-sheet-fg, #fafafa);
+  }
 }
 .reader-sheet-handle {
   position:sticky; top:-20px; z-index:1;
@@ -318,6 +353,11 @@ const VISIBLE_MIN_PX = 40;
 /** 贴屏幕顶的浮层：原文离开原位超过屏幕高度的这一份、并且被浮层遮住或出了屏幕，才算看不见了，见 followAnchor。 */
 const DOCK_CLOSE_RATIO = 0.25;
 
+export interface PopoverUnit {
+  label: string;
+  active: boolean;
+}
+
 export interface PopoverActions {
   /** The native reader keeps translation inside a bottom sheet; extension pages retain anchored popovers. */
   presentation?: "sheet";
@@ -327,6 +367,8 @@ export interface PopoverActions {
   /** 用户点了「翻译」（长选区需要确认时才出现这个按钮）。 */
   onConfirm: () => void;
   onOpenOptions: () => void;
+  /** 多字汉字词组与单字之间的快切回调。 */
+  onSelectUnit?: (index: number) => void;
   /**
    * 用户就着这一段问了一句。答案由外面流式喂回来：
    * updateAnswer 逐段覆盖，finishAnswer / failAnswer 收尾。
@@ -404,6 +446,7 @@ export class Popover {
   private sheetHandle: HTMLDivElement | null = null;
   private resetSheetDismiss: (() => void) | null = null;
   private focusTimer: ReturnType<typeof setTimeout> | null = null;
+  private units: PopoverUnit[] = [];
 
   constructor(actions: PopoverActions, typewriter: TypewriterDeps = {}) {
     this.actions = actions;
@@ -801,6 +844,29 @@ export class Popover {
     this.place(rect, expected);
   }
 
+  setUnits(units: PopoverUnit[]): void {
+    this.units = units;
+    this.renderUnits();
+  }
+
+  private renderUnits(): void {
+    const slot = this.box?.querySelector<HTMLElement>(".units");
+    if (!slot) return;
+    slot.textContent = "";
+    if (this.units.length <= 1) return;
+    this.units.forEach((unit, index) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = unit.active ? "unit-chip is-active" : "unit-chip";
+      btn.setAttribute("aria-pressed", String(unit.active));
+      btn.textContent = unit.label;
+      btn.addEventListener("click", () => {
+        if (!unit.active) this.actions.onSelectUnit?.(index);
+      });
+      slot.append(btn);
+    });
+  }
+
   showRecognizing(rect: DOMRect): void {
     // 认出来的多半是一段话，按整句预留：接着翻译会沿用这个框，等认完再挑边就晚了
     this.showStreaming(rect, "Recognizing text in the image…", "sentence");
@@ -871,6 +937,7 @@ export class Popover {
     this.render(
       rect,
       `<div class="head"><span class="term"></span><span class="meta"></span></div>
+       <div class="units" role="group" aria-label="Word and character breakdown"></div>
        <div class="tr"><span class="spin"></span></div>
        <div class="note"></div>
        <div class="usage"></div>
@@ -893,6 +960,7 @@ export class Popover {
         };
         // 和 showResult 用同一个长度：骨架是复用的，长度不一样会让词在收尾时抖一下
         this.fillTerm(nodes.termEl, term, 90);
+        this.renderUnits();
         this.stream = nodes;
       },
       EXPECTED_HEIGHT[kind],
@@ -942,10 +1010,12 @@ export class Popover {
     this.render(
       rect,
       `<div class="head"><span class="term"></span></div>
+       <div class="units" role="group" aria-label="Word and character breakdown"></div>
        <div class="meta">${source === "image" ? "Recognized" : "Selected"} ${words} ${unit}. Confirm to translate this longer passage.</div>
        <div class="ctx"><button data-act="go">Translate passage</button></div>`,
       (box) => {
         this.fillTerm(box.querySelector(".term")!, term, 80);
+        this.renderUnits();
         box.querySelector('[data-act="go"]')!.addEventListener("click", () => this.actions.onConfirm());
       },
     );
@@ -987,6 +1057,7 @@ export class Popover {
     this.render(
       rect,
       `<div class="head"><span class="term"></span><span class="meta"></span></div>
+       <div class="units" role="group" aria-label="Word and character breakdown"></div>
        <div class="tr"></div>
        <div class="note"></div>
        <div class="usage"></div>
@@ -994,6 +1065,7 @@ export class Popover {
        <div class="ask"></div>`,
       (box) => {
         this.fillTerm(box.querySelector(".term")!, s.text, 90);
+        this.renderUnits();
         fillMeta(box.querySelector(".meta")!, meta);
         box.querySelector(".tr")!.textContent = s.translation;
         const note = box.querySelector(".note")!;
@@ -1273,6 +1345,7 @@ export class Popover {
     this.stream = null;
     this.ask = null;
     this.origin = null;
+    this.units = [];
     this.anchor = null;
     this.frame = null;
     this.drift = { x: 0, y: 0 };

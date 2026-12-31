@@ -48,11 +48,16 @@ test("太短的选区不翻译", () => {
   assert.equal(v.reason, "The selection is too short");
 });
 
-test("简繁体文言片段可以翻译，无标点短句也不自动进词汇卡", () => {
+test("简繁体文言片段可以翻译，无标点短句也不自动进词汇卡，真实双音古词归入短语可复习", () => {
   for (const text of ["学而时习之，不亦说乎？", "學而時習之", "学而不思", "子曰", "读 React 文档"]) {
     const verdict = judgeSelection(text, LIMITS);
     assert.equal(verdict.ok, true, text);
     assert.equal(verdict.kind, "sentence", text);
+  }
+  for (const word of ["太守", "諸侯", "彷徨", "崩殂", "陛下"]) {
+    const verdict = judgeSelection(word, LIMITS);
+    assert.equal(verdict.ok, true, word);
+    assert.equal(verdict.kind, "phrase", word);
   }
 });
 

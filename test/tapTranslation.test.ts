@@ -289,15 +289,15 @@ test("点浮层本身不关；正文外（顶栏这类）照旧按下就关", t 
   assert.equal(popover(), null);
 });
 
-test("文言内置分词连选双音古词且避开虚词误粘，浮层支持单字原地快切与阅读器拖选释义", t => {
+test("轻点单字通过系统智能选词与内置分词识别连词，支持单字原地快切，且绝不触碰原生 selection", t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  root.innerHTML = "<p>先帝中道<em>崩殂</em>，今天下三分，水之積也不厚，落英繽紛。</p>";
+  root.innerHTML = "<p>先帝中道<em>崩殂</em>，今天下三分，水之積也不厚，有贤良方正与贡举，落英繽紛。</p>";
   const fullP = root.querySelector("p")!;
   const firstText = fullP.firstChild!;
   const emText = fullP.querySelector("em")!.firstChild!;
   const restText = fullP.lastChild!;
 
-  // 1. 点击「殂」（emText 下标 1 -> x=15）自动连选「崩殂」并按 phrase 入队，同时在浮层渲染 [崩殂] [崩] [殂] 胶囊
+  // 1. 点击「殂」（emText 下标 1 -> x=15）自动连词取「崩殂」并按 phrase 入队，同时保持原生 selection 为折叠/空
   hitNode = emText;
   pointer("pointerdown", emText.parentElement!, 15);
   pointer("pointerup", emText.parentElement!, 15);
@@ -305,54 +305,59 @@ test("文言内置分词连选双音古词且避开虚词误粘，浮层支持�
   assert.equal(requests.length, 1);
   assert.equal(requests[0]!.text, "崩殂");
   assert.equal(requests[0]!.kind, "phrase");
+  assert.equal(document.getSelection()!.isCollapsed, true, "点词不改动原生 selection");
 
   const hostBefore = popover();
   assert.ok(hostBefore?.shadowRoot);
   const chips = [...hostBefore!.shadowRoot!.querySelectorAll<HTMLButtonElement>(".unit-chip")];
   assert.deepEqual(chips.map(c => c.textContent), ["崩殂", "崩", "殂"]);
-  assert.equal(chips[0]!.getAttribute("aria-pressed"), "true");
 
-  // 2. 点击「殂」单字胶囊：不销毁浮层宿主，原地切到单字「殂」（kind="word"），且胶囊组仍保留可来回切
+  // 2. 点击「殂」单字胶囊：不销毁浮层宿主，原地切到单字「殂」（kind="word"）
   chips[2]!.click();
   assert.equal(popover(), hostBefore, "原地切换单字不拆毁重建浮层宿主");
   assert.equal(signals[0]!.aborted, true, "上一条词组在途请求被中止");
   assert.equal(requests.length, 2);
   assert.equal(requests[1]!.text, "殂");
   assert.equal(requests[1]!.kind, "word");
-  const chipsAfter = [...hostBefore!.shadowRoot!.querySelectorAll<HTMLButtonElement>(".unit-chip")];
-  assert.deepEqual(chipsAfter.map(c => [c.textContent, c.getAttribute("aria-pressed")]), [
-    ["崩殂", "false"],
-    ["崩", "false"],
-    ["殂", "true"],
-  ]);
   translator.dismiss();
 
-  // 3. 古今跨界防粘连：「今天下三分」点「今」取单字「今」，点「天」或「下」都取「天下」；「也不」拆回单字；「落英繽紛」拆为双音词「繽紛」
-  hitNode = restText; // "，今天下三分，水之積也不厚，落英繽紛。"
+  // 3. 古今跨界防粘连 + 正常双字词保留：「今天下」点「今」取「今」、点「天/下」取「天下」；「方正」保持连词；「也不」拆单字
+  hitNode = restText; // "，今天下三分，水之積也不厚，有贤良方正与贡举，落英繽紛。"
   assert.equal(textRangeAtPoint(root, 15, 25, "word")?.toString(), "今");
   assert.equal(textRangeAtPoint(root, 25, 25, "word")?.toString(), "天下");
   assert.equal(textRangeAtPoint(root, 35, 25, "word")?.toString(), "天下");
   assert.equal(textRangeAtPoint(root, 105, 25, "word")?.toString(), "也");
   assert.equal(textRangeAtPoint(root, 115, 25, "word")?.toString(), "不");
-  assert.equal(textRangeAtPoint(root, 165, 25, "word")?.toString(), "繽紛");
+  assert.equal(textRangeAtPoint(root, 175, 25, "word")?.toString(), "方正");
+  assert.equal(textRangeAtPoint(root, 255, 25, "word")?.toString(), "繽紛");
   hitNode = firstText;
   assert.equal(textRangeAtPoint(root, 5, 25, "word")?.toString(), "先帝");
 
-  // 4. 阅读器长按拖选任意范围：选区出现时展示底部「Explain」胶囊（不抢先自动发请求），点击后翻译该选区并清空原生选区把手
+  // 4. 宿主注入 Native.suggestWord（Android TextClassifier）时，优先采纳系统模型识别出的词汇（如「贡举」）
+  const win = dom.window as unknown as { Native?: { suggestWord?: (text: string, s: number, e: number) => string } };
+  win.Native = {
+    suggestWord: (line, s, e) => {
+      const idx = line.indexOf("贡举");
+      if (idx >= 0 && s >= idx && e <= idx + 2) return `${idx},${idx + 2}`;
+      return `${s},${e}`;
+    },
+  };
+  try {
+    hitNode = restText;
+    assert.equal(textRangeAtPoint(root, 205, 25, "word")?.toString(), "贡举");
+  } finally {
+    delete win.Native;
+  }
+
+  // 5. 原生拖选 selection 完全不被阅读器拦截或注入任何额外悬浮按钮
   const dragRange = document.createRange();
-  dragRange.setStart(restText, 1); // "今天下三分"
+  dragRange.setStart(restText, 1);
   dragRange.setEnd(restText, 6);
   const sel = document.getSelection()!;
   sel.removeAllRanges();
   sel.addRange(dragRange);
   document.dispatchEvent(new dom.window.Event("selectionchange"));
-  const actionHost = document.getElementById("lectern-selection-action");
-  assert.ok(actionHost?.shadowRoot, "出现拖选释义胶囊");
-  assert.equal(requests.length, 2, "未点释义按钮前不擅自请求模型");
-  actionHost!.shadowRoot!.querySelector("button")!.click();
-  assert.equal(requests.length, 3);
-  assert.equal(requests[2]!.text, "今天下三分");
-  assert.equal(requests[2]!.kind, "sentence");
-  assert.equal(sel.rangeCount, 0, "触发释义后收起原生选区");
-  assert.equal(document.getElementById("lectern-selection-action"), null);
+  assert.equal(document.getElementById("lectern-selection-action"), null, "不注入任何选区悬浮按钮");
+  assert.equal(requests.length, 2, "原生选区不触发请求");
+  sel.removeAllRanges();
 });

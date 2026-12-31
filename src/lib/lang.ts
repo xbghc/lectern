@@ -29,36 +29,46 @@ const hanWordSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter ==
   ? new Intl.Segmenter("zh", { granularity: "word" })
   : null;
 
-/**
- * 值得整词连选的双音节文言虚词／联绵词白名单：它们虽以常见虚字开头，
- * 但在古今汉语中都已凝固成双音词（如「是以」「所以」「既望」「彷徨」）。
- */
-const CLASSICAL_DISYLLABLE_ALLOWLIST = new Set([
-  "所以", "是以", "雖然", "然則", "既望", "無為", "彷彿", "彷徨",
-  "無奈", "無聊", "無雙", "無數", "無窮", "於菟",
+/** 现代词典在文言文中常见的虚词跨界伪粘连，拆回单字处理。 */
+const FALSE_CLASSICAL_COMPOUNDS = new Set([
+  "不亦", "而不", "有朋", "皆山", "忽逢", "必有", "若有", "孰能",
+  "其為", "其为", "不興", "不兴", "不解", "不求",
+]);
+
+const PARTICLE_SUFFIX_ALLOWLIST = new Set([
+  "了解", "明了", "觉得", "懂得", "值得", "获得", "取得", "使得", "不得", "舍得", "难得", "认得", "记得", "省得", "免得",
+  "目的", "有的", "别的", "真的", "似的",
+  "土地", "天地", "地方", "地域", "地位", "地带", "地址", "地道", "地球", "地理", "地步", "地狱",
+  "到底", "彻底", "基底", "功底", "家底", "班底", "谜底", "心底", "眼底", "海底", "年底", "月底",
+  "沉着", "执着", "衣着", "附着", "胶着", "着落",
+  "经过", "通过", "超过", "度过", "难过", "不过", "错过", "罪过", "过错",
+]);
+
+const ER_COMPOUND_ALLOWLIST = new Set([
+  "而且", "而后", "而後", "而今", "而已", "从而", "從而", "进而", "進而",
+  "反而", "幸而", "继而", "繼而", "俄而", "忽而", "时而", "時而", "偶而",
 ]);
 
 /**
- * 现代汉语词典容易把单音节文言虚词、判断语气词或对话「X曰」粘成伪双字词（如「之秋」「也不」「子曰」「而不」）。
- * 过滤掉这类跨词边界的现代粘连，保留真正的双音／三音古今词汇与专名（如「太守」「諸侯」「南陽」「崩殂」）。
+ * 校验系统智能选词或内置分词给出的 2–4 字候选是否为有效中文／文言词：
+ * 剔除「之／也／矣／乎／哉／焉／耳／兮／曰」等句法虚词粘连、「今天下」跨界错切以及动词后粘着的动态助词（如「举了」）。
  */
 export function cleanClassicalCompound(word: string, contextLine = word, startInLine = 0): string | null {
   const chars = [...word];
-  if (chars.length < 2 || chars.length > 3) return null;
+  if (chars.length < 2 || chars.length > 4) return null;
   if (!chars.every((c) => SINGLE_HAN.test(c))) return null;
 
   const nextChar = [...contextLine.slice(startInLine + word.length)][0] ?? "";
   const prevChar = startInLine > 0 ? [...contextLine.slice(0, startInLine)].at(-1) ?? "" : "";
-  // 「今天下三分」是「今 + 天下」，不能被现代词「今天」抢走「天」。
   if (word === "今天" && nextChar === "下") return null;
-  // 「望之蔚然而深秀者」是「蔚然 + 而」，句中紧跟汉字的「然而」拆回单字；句首转折「然而，…」则保留。
   if (word === "然而" && SINGLE_HAN.test(prevChar)) return null;
   if (/[之也矣乎哉焉耳兮曰]/u.test(word)) return null;
+  if (FALSE_CLASSICAL_COMPOUNDS.has(word)) return null;
 
-  if (chars.length === 2 && !CLASSICAL_DISYLLABLE_ALLOWLIST.has(word)) {
+  if (chars.length === 2) {
     const [a, b] = chars as [string, string];
-    if ("不而其孰皆忽必若莫乃豈蓋誠既未曾嘗方將且則雖因於于與以苟徐".includes(a)) return null;
-    if ("而有".includes(b) || a === "有") return null;
+    if ((a === "而" || b === "而") && !ER_COMPOUND_ALLOWLIST.has(word)) return null;
+    if ("了着过底的得地".includes(b) && !PARTICLE_SUFFIX_ALLOWLIST.has(word)) return null;
   }
   return word;
 }
@@ -69,42 +79,60 @@ function isSingleSegmentedWord(word: string): boolean {
   return parts.length === 1 && Boolean(parts[0]?.isWordLike);
 }
 
-/** 判断一段 2–3 字纯汉字是否为内置分词认可的词汇（而非「子曰」「学而不思」这类短句）。 */
-export function isHanCompound(text: string): boolean {
-  const normalized = normalizeSelection(text);
-  return cleanClassicalCompound(normalized) !== null && isSingleSegmentedWord(normalized);
-}
+export type NativeWordSuggester = (line: string, start: number, end: number) => { start: number; end: number } | null;
 
 /**
- * 利用内置 ICU 中文分词分析单行文本中 `offsetInLine` 处的汉字是否与相邻汉字连成词，
- * 返回该词（或退回所点单字）在 `line` 内的 UTF-16 起止下标。
+ * 分析单行文本中 `offsetInLine` 处被点击的汉字是否与相邻汉字连成词：
+ * 1. 优先调用宿主系统内置的智能选词模型（Android `TextClassifier.suggestSelection`）；
+ * 2. 若宿主未提供或只返回单字，则回退到 WebView 内置的 `Intl.Segmenter("zh", { granularity: "word" })`。
  */
-export function segmentHanWordAt(line: string, offsetInLine: number): { start: number; end: number } {
+export function segmentHanWordAt(
+  line: string,
+  offsetInLine: number,
+  nativeSuggest?: NativeWordSuggester,
+): { start: number; end: number } {
   const cp = line.codePointAt(offsetInLine);
   const charLen = cp !== undefined ? String.fromCodePoint(cp).length : 1;
   const single = { start: offsetInLine, end: Math.min(line.length, offsetInLine + charLen) };
-  if (!hanWordSegmenter || cp === undefined || !SINGLE_HAN.test(String.fromCodePoint(cp))) return single;
+  if (cp === undefined || !SINGLE_HAN.test(String.fromCodePoint(cp))) return single;
 
+  // 「今天下…」特例优先：点「今」取单字「今」，点「天」或「下」都连取「天下」。
+  if (line.slice(offsetInLine, offsetInLine + 3) === "今天下") return single;
+  if (offsetInLine >= 1 && line.slice(offsetInLine - 1, offsetInLine + 2) === "今天下") {
+    return { start: offsetInLine, end: offsetInLine + 2 };
+  }
+  if (offsetInLine >= 2 && line.slice(offsetInLine - 2, offsetInLine + 1) === "今天下") {
+    return { start: offsetInLine - 1, end: offsetInLine + 1 };
+  }
+
+  if (nativeSuggest) {
+    const winStart = Math.max(0, single.start - 100);
+    const winEnd = Math.min(line.length, single.end + 100);
+    const sub = line.slice(winStart, winEnd);
+    const suggested = nativeSuggest(sub, single.start - winStart, single.end - winStart);
+    if (suggested) {
+      const absStart = winStart + suggested.start;
+      const absEnd = winStart + suggested.end;
+      if (absStart >= 0 && absEnd <= line.length && absStart <= single.start && absEnd >= single.end && absEnd > absStart) {
+        const candidate = line.slice(absStart, absEnd);
+        if (cleanClassicalCompound(candidate, line, absStart)) {
+          return { start: absStart, end: absEnd };
+        }
+      }
+    }
+  }
+
+  if (!hanWordSegmenter) return single;
   for (const part of hanWordSegmenter.segment(line)) {
     const segStart = part.index;
     const segEnd = segStart + part.segment.length;
     if (offsetInLine < segStart || offsetInLine >= segEnd) continue;
     if (!part.isWordLike) return single;
 
-    // 「今天下…」：点「今」取「今」，点「天」或「下」都连取「天下」。
-    if (part.segment === "今天" && line.slice(segEnd, segEnd + 1) === "下") {
-      return offsetInLine === segStart ? single : { start: segStart + 1, end: segEnd + 1 };
-    }
-    if (part.segment === "下" && segStart >= 2 && line.slice(segStart - 2, segStart) === "今天") {
-      return { start: segStart - 1, end: segEnd };
-    }
-
-    if (cleanClassicalCompound(part.segment, line, segStart)) {
+    const chars = [...part.segment];
+    if (chars.length <= 3 && cleanClassicalCompound(part.segment, line, segStart)) {
       return { start: segStart, end: segEnd };
     }
-
-    // 四字格（如「落英繽紛」「存亡之秋」「苟全性命」）：拆成前后两半二次识别双音词，避免单次轻点吞下整句四字。
-    const chars = [...part.segment];
     if (chars.length === 4 && chars.every((c) => SINGLE_HAN.test(c))) {
       const firstHalf = chars.slice(0, 2).join("");
       const secondHalf = chars.slice(2, 4).join("");
@@ -139,14 +167,9 @@ export function wordCountOf(text: string): number {
  * 再长就是句子，只记录不排期。
  */
 export function classifyKind(text: string): SnippetKind {
-  // 单字及内置分词确认的 2–3 字词汇（如「太守」「彷徨」）可进入复习；
-  // 「子曰」「学而不思」「學而時習之」等短句仍归为句子，不塞进词汇卡。
-  if (hasHan(text)) {
-    const normalized = normalizeSelection(text);
-    if (SINGLE_HAN.test(normalized)) return "word";
-    if (isHanCompound(normalized)) return "phrase";
-    return "sentence";
-  }
+  // 无空格的古文不能按英文分词。划选时单字可复习，其余保守地记为片段；
+  // 阅读器轻点识词则由点词通路显式按词组处理，不改动原生选区判定。
+  if (hasHan(text)) return SINGLE_HAN.test(normalizeSelection(text)) ? "word" : "sentence";
   const n = wordCountOf(text);
   if (n <= 1) return "word";
   if (n <= 4) return "phrase";

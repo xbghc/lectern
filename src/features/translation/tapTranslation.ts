@@ -1,5 +1,24 @@
 import type { TranslationInputTiming } from "../../lib/translationDiagnostics.ts";
-import { hasHan, segmentHanWordAt } from "../../lib/lang.ts";
+import { hasHan, segmentHanWordAt, type NativeWordSuggester } from "../../lib/lang.ts";
+
+function hostWordSuggester(doc: Document): NativeWordSuggester | undefined {
+  const bridge = (doc.defaultView as (Window & { Native?: { suggestWord?: (text: string, start: number, end: number) => string } }) | null)?.Native;
+  const suggest = bridge?.suggestWord;
+  if (typeof suggest !== "function") return undefined;
+  return (line, start, end) => {
+    try {
+      const raw = suggest.call(bridge, line, start, end);
+      if (typeof raw !== "string") return null;
+      const [s, e] = raw.split(",").map(Number);
+      if (Number.isInteger(s) && Number.isInteger(e) && s! >= 0 && e! > s!) {
+        return { start: s!, end: e! };
+      }
+    } catch {
+      /* 宿主不可用时静默退回 WebView 内置分词 */
+    }
+    return null;
+  };
+}
 
 /** App 正文的点词 / 双击整句；扩展仍使用原生划词。 */
 const DOUBLE_TAP_MS = 150;
@@ -70,7 +89,7 @@ export function textRangeAtPoint(root: HTMLElement, x: number, y: number, kind: 
     const clickedCp = text.codePointAt(at);
     const clickedChar = clickedCp !== undefined ? String.fromCodePoint(clickedCp) : "";
     if (/\p{Script=Han}/u.test(clickedChar)) {
-      const span = segmentHanWordAt(line, at - lineStart);
+      const span = segmentHanWordAt(line, at - lineStart, hostWordSuggester(doc));
       start = lineStart + span.start;
       end = lineStart + span.end;
     } else {

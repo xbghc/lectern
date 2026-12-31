@@ -122,11 +122,8 @@ export class SelectionTranslator {
   private anchor: { range: Range | null; rect: DOMRect; x: number; y: number } | null = null;
   /** 排着的那一帧跟随检查，见 queueFollow。 */
   private followFrame: number | null = null;
-  /** 多字汉字选区的「整词 / 单字」快切组。 */
+  /** 点词识别出多字汉字词组时的「整词 / 单字」快切组。 */
   private unitGroup: { items: Array<{ label: string; range: Range; kind: SnippetKind }>; active: number } | null = null;
-  /** 阅读器内长按拖选后的轻量悬浮「释义」胶囊宿主。 */
-  private selectionActionHost: HTMLElement | null = null;
-  private selectionActionBtn: HTMLButtonElement | null = null;
 
   constructor(deps: SelectionDeps) {
     this.deps = deps;
@@ -158,16 +155,7 @@ export class SelectionTranslator {
         this.dismiss();
         return true;
       });
-      const win = window as Window & { __lecternExplainSelection?: () => boolean };
-      const explainHook = (): boolean => this.explainCurrentSelection();
-      win.__lecternExplainSelection = explainHook;
-      on(document, "selectionchange", () => this.syncTapRootSelectionAction());
-      this.detach.push(() => {
-        this.taps?.stop();
-        this.taps = null;
-        this.hideSelectionAction();
-        if (win.__lecternExplainSelection === explainHook) delete win.__lecternExplainSelection;
-      });
+      this.detach.push(() => { this.taps?.stop(); this.taps = null; });
       return;
     }
 
@@ -214,9 +202,8 @@ export class SelectionTranslator {
       if (this.insidePopover(e)) return;
       // 只有主键按在页面上才算：中键是自动滚动、右键是菜单；按在页面滚动条上是在滚，Chrome 也照发一个 mousedown
       if (e.button !== 0 || onRootScrollbar(e)) return;
-      // 正文里的轻点归 taps 管：浮层开着时那一下负责关（见 bindTapTranslation 的 dismiss），关着时才点词。
+      // 正文里的轻点归 taps 管：浮层开着时那优先负责关（见 bindTapTranslation 的 dismiss），关着时才点词。
       // 触摸合成的 mousedown 在抬指之后才到，这里再关一次，就会把刚发起的翻译掐掉。
-      if (this.selectionActionHost && e.composedPath().includes(this.selectionActionHost)) return;
       if (this.deps.tapRoot && e.composedPath().includes(this.deps.tapRoot)) return;
       this.dismiss();
       this.gestureStarted = performance.now();
@@ -327,7 +314,6 @@ export class SelectionTranslator {
     this.inflight = null;
     this.anchor = null;
     this.unitGroup = null;
-    this.hideSelectionAction();
     if (this.followFrame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.followFrame);
     this.followFrame = null;
     this.popover.hide();
@@ -432,101 +418,6 @@ export class SelectionTranslator {
     );
   }
 
-  private syncTapRootSelectionAction(): void {
-    const tapRoot = this.deps.tapRoot;
-    if (!tapRoot || !tapRoot.isConnected) {
-      this.hideSelectionAction();
-      return;
-    }
-    const sel = document.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || isEditable(sel.anchorNode) || this.popover.holdsSelection()) {
-      this.hideSelectionAction();
-      return;
-    }
-    const range = sel.getRangeAt(0);
-    if (!tapRoot.contains(range.commonAncestorContainer)) {
-      this.hideSelectionAction();
-      return;
-    }
-    const verdict = judgeSelection(range.toString(), this.deps.settings());
-    if (!verdict.ok) {
-      this.hideSelectionAction();
-      return;
-    }
-    this.showSelectionAction(verdict.text);
-  }
-
-  private showSelectionAction(text: string): void {
-    if (!this.selectionActionHost) {
-      const host = document.createElement("div");
-      host.id = "lectern-selection-action";
-      host.style.cssText = "all:initial;position:fixed;left:50%;bottom:calc(22px + max(env(safe-area-inset-bottom, 0px), var(--inset-bottom, 0px)));transform:translateX(-50%);z-index:2147483646;pointer-events:auto;";
-      const shadow = host.attachShadow({ mode: "open" });
-      const style = document.createElement("style");
-      style.textContent = `
-        button {
-          display: inline-flex; align-items: center; gap: 6px;
-          min-height: 40px; padding: 8px 16px; border-radius: 999px;
-          border: 1px solid rgba(255, 255, 255, 0.16);
-          background: #18181b; color: #fafafa;
-          box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
-          font: 600 13.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-          cursor: pointer; white-space: nowrap;
-          -webkit-tap-highlight-color: transparent;
-          user-select: none; -webkit-user-select: none;
-        }
-        button:active { transform: scale(0.97); }
-        @media (prefers-color-scheme: dark) {
-          button { background: #fafafa; color: #09090b; border-color: rgba(0, 0, 0, 0.12); }
-        }
-      `;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const keepSelection = (e: Event): void => { e.preventDefault(); e.stopPropagation(); };
-      btn.addEventListener("pointerdown", keepSelection);
-      btn.addEventListener("mousedown", keepSelection);
-      btn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.explainCurrentSelection();
-      });
-      shadow.append(style, btn);
-      document.documentElement.appendChild(host);
-      this.selectionActionHost = host;
-      this.selectionActionBtn = btn;
-    }
-    const chars = [...text];
-    const preview = chars.length <= 6 ? ` “${text}”` : "";
-    if (this.selectionActionBtn) {
-      this.selectionActionBtn.textContent = `Explain${preview}`;
-      this.selectionActionBtn.setAttribute("aria-label", `Explain selected text: ${text.slice(0, 40)}`);
-    }
-  }
-
-  private hideSelectionAction(): void {
-    this.selectionActionHost?.remove();
-    this.selectionActionHost = null;
-    this.selectionActionBtn = null;
-  }
-
-  /** 将阅读器中用户长按拖选的原生选区送入释义面板，并收起原生选区把手。 */
-  explainCurrentSelection(): boolean {
-    const tapRoot = this.deps.tapRoot;
-    const sel = document.getSelection();
-    if (!tapRoot || !sel || sel.isCollapsed || sel.rangeCount === 0 || isEditable(sel.anchorNode) || this.popover.holdsSelection()) {
-      return false;
-    }
-    const liveRange = sel.getRangeAt(0);
-    if (!tapRoot.contains(liveRange.commonAncestorContainer)) return false;
-    const range = liveRange.cloneRange();
-    sel.removeAllRanges();
-    this.hideSelectionAction();
-    const now = performance.now();
-    this.warm();
-    this.evaluateRange(range, undefined, { source: "touch-selection", started: now, committed: now, resolved: now, debounceEnded: now });
-    return true;
-  }
-
   private evaluateRange(range: Range, kind?: TapKind | SnippetKind, input?: TranslationInputTiming, keepUnits = false): void {
     const settings = this.deps.settings();
     // 明确点词也允许 I / a；双击的短句始终按句子记录，不生成词组复习卡。
@@ -542,9 +433,11 @@ export class SelectionTranslator {
       : rawRect;
     if (rect.width === 0 && rect.height === 0) return;
 
+    // 点词识别出 2–4 字中文词组时按 phrase 处理（提供词义用法并可进入复习队列），其余保持原有粒度。
+    const tappedMultiHan = kind === "word" && [...verdict.text].length >= 2 && [...verdict.text].every((c) => SINGLE_HAN_CHAR.test(c));
     const effectiveKind: SnippetKind = kind === "sentence"
       ? "sentence"
-      : verdict.kind === "phrase" && kind === "word"
+      : tappedMultiHan
         ? "phrase"
         : (kind ?? verdict.kind);
 

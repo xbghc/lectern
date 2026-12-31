@@ -14,11 +14,15 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.LocaleList;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
 import android.util.Base64;
 import android.view.PixelCopy;
+import android.view.textclassifier.TextClassificationManager;
+import android.view.textclassifier.TextClassifier;
+import android.view.textclassifier.TextSelection;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -52,6 +56,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -113,6 +118,59 @@ public class NativeBridge {
     NativeBridge(MainActivity activity, WebView web) {
         this.activity = activity;
         this.web = web;
+        // 预热系统内置的智能选词服务（DefaultTextClassifierService），确保首次点词时已绑定就绪。
+        pool.execute(() -> {
+            try {
+                TextClassificationManager tcm = activity.getSystemService(TextClassificationManager.class);
+                if (tcm != null) {
+                    LocaleList locales = LocaleList.forLanguageTags("zh-CN,zh-Hant");
+                    TextClassifier tc = tcm.getTextClassifier();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        tc.suggestSelection(new TextSelection.Request.Builder("测试分词", 0, 1)
+                                .setDefaultLocales(locales).build());
+                    } else {
+                        tc.suggestSelection("测试分词", 0, 1, locales);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    /**
+     * 调用安卓系统内置的 TextClassifier（智能选词引擎）分析点击处的汉字是否与相邻字连成词，
+     * 返回 UTF-16 起止下标 "start,end"；超时或异常时退回单字范围。
+     */
+    @JavascriptInterface
+    public String suggestWord(String text, int start, int end) {
+        if (closed || text == null || start < 0 || end <= start || end > text.length()) {
+            return start + "," + end;
+        }
+        try {
+            return pool.submit(() -> {
+                TextClassificationManager tcm = activity.getSystemService(TextClassificationManager.class);
+                if (tcm == null) return start + "," + end;
+                TextClassifier tc = tcm.getTextClassifier();
+                LocaleList locales = LocaleList.forLanguageTags("zh-CN,zh-Hant,en");
+                TextSelection sel;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    TextSelection.Request req = new TextSelection.Request.Builder(text, start, end)
+                            .setDefaultLocales(locales)
+                            .build();
+                    sel = tc.suggestSelection(req);
+                } else {
+                    sel = tc.suggestSelection(text, start, end, locales);
+                }
+                int s = sel.getSelectionStartIndex();
+                int e = sel.getSelectionEndIndex();
+                if (s >= 0 && e > s && s <= start && e >= end && e <= text.length()) {
+                    return s + "," + e;
+                }
+                return start + "," + end;
+            }).get(100, TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {
+            return start + "," + end;
+        }
     }
 
     /* ==================== 截图翻译 ==================== */

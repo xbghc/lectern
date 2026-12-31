@@ -63,6 +63,8 @@ export interface NativeBridge {
   updateArm(version: string): void;
   /** 上一次自动安装失败的原因，JSON `{version,message}`；没有是空串。 */
   updateFailure(): string;
+  /** 调用系统内置 TextClassifier 分析所点击汉字与相邻字的成词范围，返回 "start,end"。 */
+  suggestWord?(text: string, start: number, end: number): string;
 }
 
 /** 宿主 → 页面的回调。宿主用 evaluateJavascript 调它们。 */

@@ -8,7 +8,7 @@ import { bindSheetHandleDismiss, setupArticleSheet, setupReadingTools } from "./
 import { decorateIcons } from "../ui/icons.ts";
 import { bookProgress } from "../books/progress.ts";
 import { startFullscreen, type FullscreenReading } from "./fullscreen.ts";
-import { sanitizeArticle } from "./sanitize.ts";
+import { sanitizeArticle, stripDuplicateLeadingHeading } from "./sanitize.ts";
 import { extractFromContainer } from "../features/reading/paragraphs.ts";
 import { cancelRegion } from "../features/translation/screenshot.ts";
 import { createPageHost } from "../core/page/host.ts";
@@ -164,10 +164,10 @@ function showStatus(text: string, retry?: () => void, allowBack = false): void {
  * 阅读器页面上的功能插件：专注记录和划词翻译，各判各的。
  * 这里的内容都是用户自己挑来读的，翻译不看白名单（autoEnable）。
  */
-function makePage(body: HTMLElement, title: string, approvedArticle: boolean, onChange: () => void) {
+function makePage(body: HTMLElement, tapRoot: HTMLElement, title: string, approvedArticle: boolean, onChange: () => void) {
   return createPageHost({
     reading: readingPlugin({ focus: "assume", approvedArticle, overlays: false, extract: () => extractFromContainer(body, title) }),
-    translation: translationPlugin({ tapRoot: body, autoEnable: true, presentation: "sheet" }),
+    translation: translationPlugin({ tapRoot, autoEnable: true, presentation: "sheet" }),
   }, { title: () => title, onChange });
 }
 let page: ReturnType<typeof makePage> | null = null;
@@ -535,6 +535,7 @@ async function main(): Promise<void> {
   box.append(heading);
   const body = el("div", "body");
   body.innerHTML = sanitizeArticle(cached.html, pageUrl, document, !!cached.archiveManifest || !!cached.book);
+  stripDuplicateLeadingHeading(body, cached.title);
   const remoteImages = !cached.archiveManifest && !cached.book;
   for (const [index, img] of [...body.querySelectorAll("img")].entries()) {
     img.decoding = "async";
@@ -618,7 +619,7 @@ async function main(): Promise<void> {
   }
   await assertDataIdentity(identity);
   const title = cached.title;
-  page = makePage(body, title, !!cached.archiveManifest || !!cached.book, () => renderMeta(pageUrl));
+  page = makePage(body, box, title, !!cached.archiveManifest || !!cached.book, () => renderMeta(pageUrl));
   page.start(pageUrl);
   hostHooks.visibility = (v) => page?.get("reading")?.setVisible(v);
   renderMeta(pageUrl);

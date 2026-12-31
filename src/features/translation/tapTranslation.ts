@@ -6,7 +6,7 @@ const DOUBLE_TAP_MS = 150;
 const MOVE_PX = 12;
 const DOUBLE_TAP_PX = 32;
 const BLOCKS = "p, li, blockquote, td, th, dd, dt, h1, h2, h3, h4, h5, h6, figcaption, pre, article, section, div";
-const INTERACTIVE = "a, button, input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=button]";
+const INTERACTIVE = "a, button, input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=button], .notice, .status";
 
 export type TapKind = "word" | "sentence";
 

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { sanitizeArticle } from "../src/app/sanitize.ts";
+import { sanitizeArticle, stripDuplicateLeadingHeading } from "../src/app/sanitize.ts";
 
 const doc = new JSDOM("<!doctype html><html><body></body></html>").window.document;
 const clean = (html: string, base = "https://example.com/post/1"): string => sanitizeArticle(html, base, doc);
@@ -39,4 +39,29 @@ test("表格与列表的结构属性保留，其余属性去掉", () => {
 
 test("svg 与表单不进正文", () => {
   assert.equal(clean(`<p>a</p><svg onload="x"><circle/></svg><form><input><button>b</button></form>`), "<p>a</p>");
+});
+
+test("去除正文开头与章节目录重复的标题（含全角空格、嵌套容器与拆行章名），保留正常首段", () => {
+  const run = (html: string, title: string): string => {
+    const box = doc.createElement("div");
+    box.innerHTML = clean(html);
+    stripDuplicateLeadingHeading(box, title);
+    return box.innerHTML;
+  };
+  assert.equal(
+    run(`<h2>十一　制策之试</h2><p>宋沿隋唐的贡举制度，设进士科以得常才。</p>`, "十一 制策之试"),
+    `<p>宋沿隋唐的贡举制度，设进士科以得常才。</p>`,
+  );
+  assert.equal(
+    run(`<header><div><p><strong>十一　制策之试</strong></p></div></header><p>正文第一段。</p>`, "十一 制策之试"),
+    `<p>正文第一段。</p>`,
+  );
+  assert.equal(
+    run(`<p>十一</p><h3>制策之试</h3><p>正文第一段。</p>`, "十一 制策之试"),
+    `<p>正文第一段。</p>`,
+  );
+  assert.equal(
+    run(`<p>宋沿隋唐的贡举制度，设进士科以得常才。</p>`, "十一 制策之试"),
+    `<p>宋沿隋唐的贡举制度，设进士科以得常才。</p>`,
+  );
 });

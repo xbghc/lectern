@@ -156,10 +156,14 @@ body.reader[data-reader-chinese="serif"] { --reader-chinese-family: "Noto Serif 
 body.reader[data-reader-chinese="sans"] { --reader-chinese-family: var(--reader-sans); }
 body.reader[data-reader-chinese="kai"] { --reader-chinese-family: var(--reader-kai); }
 body.reader .article [data-reader-script="zh"] { font-family: var(--reader-chinese-family); }
-/* Translation's close button restores focus to .body (tabindex=-1). Chromium's
- * default focus outline then frames the whole article. Keep focus for keyboard
- * and screen readers, but only interactive controls need a visible focus ring. */
-body.reader .article .body:focus { outline: none; }
+/* Translation's close action restores programmatic focus to the tap container (tabindex=-1).
+ * Chromium's default focus outline would otherwise draw a 1px light border around the whole
+ * article viewport. Keep focus for keyboard and screen readers; only interactive controls show rings. */
+body.reader .article:focus,
+body.reader .article .body:focus,
+body.reader [tabindex="-1"]:focus {
+  outline: none;
+}
 body.reader .visually-hidden {
   position: absolute;
   width: 1px;

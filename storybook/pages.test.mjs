@@ -1412,6 +1412,10 @@ test('mobile reader modal vocabulary sheet, CJK typography runs, auto-focused TO
     await settle();
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     assert.equal(sheet.hidden, true);
+    const articleMain = document.getElementById('article');
+    articleMain.tabIndex = -1;
+    articleMain.focus();
+    assert.equal(article.dom.window.getComputedStyle(articleMain).outlineStyle, 'none', 'programmatic focus on #article never draws a viewport border');
     assert.deepEqual(Array.from(article.dom.window.__previewErrors), []);
   } finally { article.close(); }
 });
